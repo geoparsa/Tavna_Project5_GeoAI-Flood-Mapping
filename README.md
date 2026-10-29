@@ -40,7 +40,6 @@ The study area and flood event will be selected based on data availability and t
 - `data/raw/` — Original, unmodified datasets.
 - `data/processed/` — Final datasets ready for analysis and model training.
 - `metadata/` — Data sources and metadata
-- `notebooks/` — Exploratory analysis
 - `src/` — Main Python code
 - `results/` — Model outputs and evaluation results
 - `figures/` — Maps and figures
