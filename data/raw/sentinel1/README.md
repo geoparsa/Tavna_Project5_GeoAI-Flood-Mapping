@@ -1,1 +1,1 @@
-This folder has 2 subfolders for our project's study areas  
+This folder has 2 subfolders for Time series
