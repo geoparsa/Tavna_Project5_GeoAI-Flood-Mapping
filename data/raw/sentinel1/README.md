@@ -1,1 +1,1 @@
-This folder has 2 subfolders for Time series
+This folder has 2 subfolders for time series
