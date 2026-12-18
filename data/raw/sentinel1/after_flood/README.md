@@ -22,4 +22,11 @@ Two case studies are included:
 - CRS:(Golestan: EPSG:32639,Khuzestan: EPSG:32640)
 - Spatial Resolution: 10 m
 
+- # Sentinel-1 Before-Flood Data
+
+| Case Study | Study Area | Acquisition Date |
+|---|---|---|
+| Golestan | Gomishan, Aq Qala, and Bandar Torkaman | 2019-03-29 |
+| Khuzestan | Southern Dezful and Northern Ahvaz | 2019-04-02 |
+
 **Note:** Due to large file sizes, the original GeoTIFF files are hosted externally and are not included in this repository.
