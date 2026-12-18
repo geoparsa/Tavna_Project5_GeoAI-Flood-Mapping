@@ -1,0 +1,73 @@
+# Project configuration
+project:
+  name: "Tavna Project 5 - GeoAI Flood Mapping"
+  task: "Binary semantic segmentation for flood mapping"
+  event_year: 2019
+  study_areas:
+    - "Golestan Province, Iran"
+    - "Khuzestan Province, Iran"
+
+spatial:
+  resolution_m: 10
+  patch_size: [256, 256]
+  input_channels: 13
+  validation_strategy: "Spatial 5-Fold Cross-Validation"
+  folds: [1, 2, 3, 4, 5]
+
+inputs:
+  # Channel order must match the HDF5 X array exactly.
+  channel_order:
+    - "S1_after_VV"
+    - "S1_after_VH"
+    - "S1_before_VV"
+    - "S1_before_VH"
+    - "DEM"
+    - "Slope"
+    - "Permanent_Water"
+    - "S2_B2"
+    - "S2_B3"
+    - "S2_B4"
+    - "S2_B8"
+    - "S2_B11"
+    - "S2_B12"
+
+  groups:
+    sentinel1_after_flood: ["VV", "VH"]
+    sentinel1_before_flood: ["VV", "VH"]
+    sentinel2: ["B2", "B3", "B4", "B8", "B11", "B12"]
+    terrain: ["DEM", "Slope"]
+    ancillary: ["Permanent_Water"]
+
+labels:
+  task_type: "binary"
+  classes:
+    non_flood: 0
+    flood: 1
+  ignore_label: 255
+
+preprocessing:
+  nodata_threshold: -9000.0
+  normalization:
+    method: "per-band Z-score"
+    statistics_scope: "Original training patches only, separately for each fold"
+    valid_pixels_only: true
+    std_floor: 1.0e-6
+    invalid_pixels_after_normalization: 0.0
+
+  invalid_input_mask:
+    description: >
+      A pixel is invalid if any input value is non-finite or below the NoData
+      threshold; all six Sentinel-2 bands are zero; Sentinel-2 B8 is non-positive;
+      or any Sentinel-2 reflectance is below -0.05.
+    logic:
+      - "any channel is non-finite or < -9000"
+      - "all S2 bands (channels 8-13) are equal to 0"
+      - "S2 B8 (channel 11) <= 0"
+      - "any S2 band (channels 8-13) < -0.05"
+
+data:
+  training_source: "Augmented_Folds/fold_{k}_augmented.h5"
+  manifest_source: "Augmented_Folds/fold_{k}_augmented_manifest.csv"
+  validation_uses_original_patches_only: true
+  normalization_statistics_use_original_training_patches_only: true
+  online_augmentation: false

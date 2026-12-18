@@ -1,0 +1,89 @@
+{
+  "project": "Tavna_Project5_GeoAI-Flood-Mapping",
+  "protocol": {
+    "cross_validation": "Spatial 5-Fold",
+    "folds": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "seed": 42,
+    "max_epochs": 100,
+    "early_stopping": {
+      "monitor": "validation pixel Dice",
+      "patience": 15,
+      "min_delta": 0.0001
+    },
+    "batch_size": 8,
+    "optimizer": "AdamW",
+    "weight_decay": 0.0001,
+    "loss": {
+      "type": "0.5 * BCEWithLogitsLoss + 0.5 * DiceLoss",
+      "dice_mode": "batch",
+      "smooth_epsilon": 1.0,
+      "positive_class_weight": "auto: clip(n_negative / max(n_positive, 1), 1.0, 30.0)"
+    },
+    "scheduler": {
+      "type": "ReduceLROnPlateau",
+      "monitor": "validation Dice",
+      "mode": "max",
+      "factor": 0.5,
+      "patience": 5
+    },
+    "gradient_clipping_max_norm": 1.0,
+    "mixed_precision": "CUDA AMP",
+    "online_augmentation": false,
+    "evaluation_threshold": 0.5,
+    "threshold_comparison": ">="
+  },
+  "normalization": {
+    "method": "per-fold, per-band Z-score",
+    "statistics_from": "original training patches only",
+    "valid_pixels_only": true,
+    "shared_statistics_directory": "Model/norm_stats_per_fold",
+    "standard_deviation_floor": 1e-06,
+    "invalid_input_pixels_after_normalization": 0.0
+  },
+  "models": {
+    "U-Net": {
+      "learning_rate": 0.0001,
+      "architecture": "Custom U-Net",
+      "input_channels": 13,
+      "output_channels": 1,
+      "base_filters": 32,
+      "depth": 4
+    },
+    "SegFormer": {
+      "learning_rate": 0.0001,
+      "architecture_details": "Use the final SegFormer implementation/configuration from the experiment code."
+    },
+    "DeepLabV3+": {
+      "learning_rate": 0.0001,
+      "architecture_details": "Use the final DeepLabV3+ implementation/configuration from the experiment code."
+    },
+    "TerraMind_Full": {
+      "backbone": "terramind_v1_small",
+      "pretrained": true,
+      "encoder_trainable": true,
+      "encoder_learning_rate": 1e-05,
+      "decoder_and_fusion_learning_rate": 0.0001,
+      "warmup_steps": 200
+    },
+    "TerraMind_Frozen": {
+      "backbone": "terramind_v1_small",
+      "pretrained": true,
+      "encoder_trainable": false,
+      "encoder_learning_rate": null,
+      "decoder_and_fusion_learning_rate": 0.0001,
+      "warmup_steps": 200
+    }
+  },
+  "mask_constants": {
+    "NODATA_TH": -9000.0,
+    "LABEL_IGNORE": 255,
+    "LABEL_FLOOD": 1
+  },
+  "reproducibility_note": "Architecture-specific settings should be taken from each final training script. TerraMind Full and Frozen use the same architecture; only encoder trainability differs."
+}
