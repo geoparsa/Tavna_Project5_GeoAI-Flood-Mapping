@@ -1,4 +1,4 @@
-# Sentinel-1 Before-Flood Data
+# Sentinel-1 After-Flood Data
 
 This directory contains pre-flood Sentinel-1 SAR imagery used in the flood mapping project.
 
