@@ -30,5 +30,6 @@ B11 and B12 were resampled to 10 m during preprocessing.
 - Format: GeoTIFF (.tif)
 - Number of Bands: 6
 - Final Spatial Resolution: 10 m
+- CRS: (Golestan: EPSG:32640, Khuzestan:EPSG:32639)
 
 **Note:** Original imagery files are hosted externally due to their large file sizes.
