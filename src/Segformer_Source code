@@ -1,0 +1,271 @@
+# =====================================================================
+# SegFormer
+# - All settings are defined in CFG and EXPERIMENTS.
+# - Each experiment is saved in OUT_ROOT/<name>/Fold_k/.
+# - Same setup as UNet_fixed.py:
+#   Shared validity mask, fold-specific normalization statistics,
+#   pos_weight, threshold >=, best checkpoint based on Val Pixel Dice,
+#   and learning rate scheduler.
+# - Training stops if pretrained weights cannot be loaded.
+# =====================================================================
+
+# %% Cell 1
+from google.colab import drive
+drive.mount('/content/drive')
+import importlib, subprocess, sys
+for mod, pkg in [("transformers", "transformers>=4.40")]:
+    try: importlib.import_module(mod)
+    except ImportError: subprocess.run([sys.executable, "-m", "pip", "-q", "install", pkg])
+
+# %% Cell 2: Settings
+import os, json, random, time, shutil, copy, traceback
+from pathlib import Path
+import numpy as np, pandas as pd, h5py
+import torch, torch.nn as nn, torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
+import transformers
+from transformers import SegformerConfig, SegformerForSemanticSegmentation
+
+BASE      = Path('/content/drive/MyDrive/Train_Test_validation_fixed')
+AUG_DIR   = BASE / 'Augmented_Folds'
+OUT_ROOT  = Path('/content/drive/MyDrive/Model/Segformer/Second_train')
+STATS_DIR = Path('/content/drive/MyDrive/Model/norm_stats_per_fold')   # Shared by all three models
+
+CFG = dict(
+    backbone="nvidia/mit-b2",
+    pretrained=False,          # True: use ImageNet weights. False: random initialization.
+    lr=1e-4,                  # Encoder learning rate
+    decoder_lr_mult=10.0,     # Head learning rate = lr * this value
+    weight_decay=1e-4,
+    epochs=100,
+    patience=15,
+    min_delta=1e-4,
+    batch_size=8,
+    grad_clip=1.0,            # None = no gradient clipping
+    sched_factor=0.5,         # ReduceLROnPlateau based on Val Dice
+    sched_patience=5,
+    pos_weight="auto",        # "auto" = calculate neg/pos from the training data
+    pos_weight_max=30.0,
+    bce_w=0.5, dice_w=0.5,    # Same loss weights as U-Net
+    use_sampler=False,        # WeightedRandomSampler, disabled by default
+    sampler_boost=3.0,
+    online_aug=False,         # Random flips and 90-degree rotations on training patches
+    threshold=0.5,            # Predictions use >= threshold
+    use_amp=True,
+    num_workers=2,
+    seed=42,
+    folds=[1, 2, 3, 4, 5],
+)
+
+EXPERIMENTS = [
+    dict(name="mitb2_pretrained", pretrained=False),
+    # dict(name="mitb2_scratch", pretrained=False, lr=1e-4),      # Control: same architecture without pretraining
+    # dict(name="mitb2_pretrained_aug", pretrained=True, online_aug=True),
+]
+
+NODATA_TH, LABEL_IGNORE, LABEL_FLOOD, S = -9000.0, 255, 1, 256
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("device:", DEVICE, "| torch", torch.__version__, "| transformers", transformers.__version__)
+assert DEVICE.type == "cuda", "Runtime must use a GPU"
+
+def set_seed(s):
+    random.seed(s); np.random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)
+
+
+# %% Cell 3: Validity mask and normalization statistics
+def invalid_input_pixels(x):          # Raw input with shape (13,H,W), before normalization
+    nodata = (~np.isfinite(x) | (x < NODATA_TH)).any(axis=0)
+    s2 = x[7:13]
+    return (nodata
+            | (s2 == 0).all(axis=0)        # Missing Sentinel-2 data
+            | (x[10] <= 0)                 # Invalid B8 values
+            | (s2 < -0.05).any(axis=0))    # Negative reflectance values
+
+def local_h5(k):
+    src = AUG_DIR / f'fold_{k}_augmented.h5'; dst = Path('/content') / src.name
+    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+        print(f"Copying {src.name} ..."); shutil.copy(str(src), str(dst))
+    return dst
+
+def load_manifest(k):
+    df = pd.read_csv(AUG_DIR / f'fold_{k}_augmented_manifest.csv')
+    df['split'] = df['split'].astype(str).str.strip().str.lower()
+    return df
+
+def fold_stats(k, h5_path, df):
+    """Calculate band statistics and flood/non-flood pixel counts using valid pixels from original training patches."""
+    STATS_DIR.mkdir(parents=True, exist_ok=True)
+    p = STATS_DIR / f'fold_{k}.json'
+    if p.exists(): return json.load(open(p))
+    idx = df[(df.split == 'train') & (df.is_augmented == 0)]['output_index'].astype(int).values
+    s = np.zeros(13, np.float64); ss = np.zeros(13, np.float64); n = 0; npos = nneg = 0
+    with h5py.File(h5_path, 'r') as f:
+        for i in idx:
+            x = f['X'][int(i)].astype(np.float32); y = np.squeeze(f['Y'][int(i)])
+            valid = ~invalid_input_pixels(x) & (y != LABEL_IGNORE)
+            v = x[:, valid].astype(np.float64)
+            s += v.sum(1); ss += (v ** 2).sum(1); n += v.shape[1]
+            npos += int(((y == LABEL_FLOOD) & valid).sum()); nneg += int(((y == 0) & valid).sum())
+    mean = s / n; std = np.sqrt(np.maximum(ss / n - mean ** 2, 1e-12))
+    out = dict(mean=mean.tolist(), std=np.maximum(std, 1e-6).tolist(), n_valid_px=int(n), n_patches=int(len(idx)),
+               n_pos=npos, n_neg=nneg, source="train originals of fold, valid px only")
+    json.dump(out, open(p, 'w'), indent=1)
+    return out
+
+class FloodDS(Dataset):
+    def __init__(self, h5_path, indices, mean, std, augment=False):
+        self.h5p, self.idx, self.augment, self._h5 = str(h5_path), np.asarray(indices, np.int64), augment, None
+        self.mean = np.asarray(mean, np.float32)[:, None, None]; self.std = np.asarray(std, np.float32)[:, None, None]
+    def __len__(self): return len(self.idx)
+    def __getitem__(self, i):
+        if self._h5 is None: self._h5 = h5py.File(self.h5p, 'r')
+        x = self._h5['X'][int(self.idx[i])].astype(np.float32); y = np.squeeze(self._h5['Y'][int(self.idx[i])])
+        assert x.shape[-2:] == (S, S), f"Unexpected shape {x.shape}"
+        bad = invalid_input_pixels(x); valid = (~bad) & (y != LABEL_IGNORE)
+        target = ((y == LABEL_FLOOD) & valid).astype(np.float32)
+        x = (x - self.mean) / self.std; x[:, bad] = 0.0
+        valid = valid.astype(np.float32)
+        if self.augment:
+            k = random.randint(0, 3); fl = random.random() < 0.5
+            x, target, valid = [np.rot90(a, k, axes=(-2, -1)) for a in (x, target, valid)]
+            if fl: x, target, valid = [np.flip(a, -1) for a in (x, target, valid)]
+        c = np.ascontiguousarray
+        return torch.from_numpy(c(x)), torch.from_numpy(c(target)), torch.from_numpy(c(valid))
+
+
+# %% Cell 4: Model
+def build_model(cfg, n_ch=13):
+    """Stop training if loading or adapting pretrained weights fails."""
+    try:
+        if cfg['pretrained']:
+            model = SegformerForSemanticSegmentation.from_pretrained(cfg['backbone'], num_labels=1, ignore_mismatched_sizes=True)
+            emb = model.segformer.encoder.patch_embeddings[0].proj
+            if emb.in_channels != n_ch:
+                new = nn.Conv2d(n_ch, emb.out_channels, emb.kernel_size, emb.stride, emb.padding)
+                with torch.no_grad():
+                    new.weight.copy_(emb.weight.mean(1, keepdim=True).repeat(1, n_ch, 1, 1) * 3.0 / n_ch); new.bias.copy_(emb.bias)
+                model.segformer.encoder.patch_embeddings[0].proj = new
+            model.config.num_channels = n_ch
+        else:
+            conf = SegformerConfig.from_pretrained(cfg['backbone'], num_labels=1); conf.num_channels = n_ch
+            model = SegformerForSemanticSegmentation(conf)
+        model = model.to(DEVICE)
+        with torch.no_grad():                                               # Quick forward pass to check the model
+            model.eval(); model(pixel_values=torch.zeros(1, n_ch, S, S, device=DEVICE))
+    except Exception as e:
+        traceback.print_exc()
+        raise RuntimeError(f"Model setup failed ({repr(e)[:150]}). Check the internet connection or Hugging Face access.")
+    print(f"[model] backbone={cfg['backbone']} pretrained={cfg['pretrained']} hidden_sizes={model.config.hidden_sizes} "
+          f"params={sum(p.numel() for p in model.parameters())/1e6:.1f}M")
+    return model
+
+def forward_logits(model, x):        # Upsample predictions to the original image size
+    o = model(pixel_values=x).logits
+    return F.interpolate(o, size=x.shape[-2:], mode="bilinear", align_corners=False).squeeze(1)
+
+def make_loss(pos_weight):
+    pw = torch.tensor(float(pos_weight), device=DEVICE)
+    def loss_fn(lg, y, v):
+        b = (F.binary_cross_entropy_with_logits(lg, y, pos_weight=pw, reduction='none') * v).sum() / v.sum().clamp(min=1)
+        p = torch.sigmoid(lg) * v
+        d = 1 - (2 * (p * y).sum() + 1) / (p.sum() + (y * v).sum() + 1)
+        return CFG_ACTIVE['bce_w'] * b + CFG_ACTIVE['dice_w'] * d
+    return loss_fn
+
+def confusion(lg, y, v, thr):
+    pred = (torch.sigmoid(lg.float()) >= thr).float() * v; t = y * v
+    return (pred * t).sum().item(), (pred * (1 - t)).sum().item(), ((1 - pred) * t).sum().item()
+
+def metrics(tp, fp, fn, e=1e-8):
+    return dict(Dice=2 * tp / (2 * tp + fp + fn + e), IoU=tp / (tp + fp + fn + e), Precision=tp / (tp + fp + e), Recall=tp / (tp + fn + e))
+
+
+# %% Cell 5: Train one fold
+CFG_ACTIVE = CFG
+
+def train_fold(k, cfg, out_root):
+    global CFG_ACTIVE
+    CFG_ACTIVE = cfg
+    set_seed(cfg['seed'])
+    out = out_root / f'Fold_{k}'; out.mkdir(parents=True, exist_ok=True)
+    h5 = local_h5(k); df = load_manifest(k); st = fold_stats(k, h5, df)
+    tr = df[df.split == 'train']; va = df[(df.split == 'validation') & (df.is_augmented == 0)]
+    assert not (set(tr.source_patch_id.astype(str)) & set(va.source_patch_id.astype(str))), "Train/Val data leakage"
+    tr_idx, va_idx = tr.output_index.astype(int).values, va.output_index.astype(int).values
+    sampler = None
+    if cfg['use_sampler']:
+        with h5py.File(h5, 'r') as f:
+            has = np.array([(np.squeeze(f['Y'][int(i)]) == LABEL_FLOOD).any() for i in tr_idx])
+        sampler = WeightedRandomSampler(torch.as_tensor(np.where(has, cfg['sampler_boost'], 1.0), dtype=torch.double),
+                                        num_samples=len(tr_idx), replacement=True)
+    tl = DataLoader(FloodDS(h5, tr_idx, st['mean'], st['std'], cfg['online_aug']), batch_size=cfg['batch_size'],
+                    shuffle=sampler is None, sampler=sampler, num_workers=cfg['num_workers'], pin_memory=True, drop_last=True)
+    val_ds = FloodDS(h5, va_idx, st['mean'], st['std'])
+    vl = DataLoader(val_ds, batch_size=cfg['batch_size'], shuffle=False, num_workers=cfg['num_workers'], pin_memory=True)
+
+    pw = float(np.clip(st['n_neg'] / max(st['n_pos'], 1), 1.0, cfg['pos_weight_max'])) if cfg['pos_weight'] == "auto" else float(cfg['pos_weight'])
+    print(f"\n[Fold {k}] train={len(tr_idx)} val={len(va_idx)} pos_weight={pw:.2f} lr={cfg['lr']} stats from {st['n_patches']} train patches")
+    model = build_model(cfg)
+    enc = [p for n, p in model.named_parameters() if n.startswith('segformer.')]
+    head = [p for n, p in model.named_parameters() if not n.startswith('segformer.')]
+    opt = torch.optim.AdamW([dict(params=enc, lr=cfg['lr']), dict(params=head, lr=cfg['lr'] * cfg['decoder_lr_mult'])],
+                            weight_decay=cfg['weight_decay'])
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode='max', factor=cfg['sched_factor'], patience=cfg['sched_patience'])
+    amp = cfg['use_amp']; scaler = torch.amp.GradScaler('cuda', enabled=amp)
+    loss_fn = make_loss(pw)
+    json.dump(dict(cfg, fold=k, BACKBONE=cfg['backbone'], input_channels=13, norm_mean=st['mean'], norm_std=st['std'],
+                   norm_source=f"fold_{k} train originals, valid px (file: {STATS_DIR / f'fold_{k}.json'})",
+                   pos_weight=pw, pretrained_loaded=bool(cfg['pretrained']), model_hidden_sizes=model.config.hidden_sizes,
+                   model_depths=model.config.depths, versions=dict(torch=torch.__version__, transformers=transformers.__version__)),
+              open(out / 'config.json', 'w'), indent=1, default=str)
+
+    best, bad, hist = -1.0, 0, []
+    for ep in range(1, cfg['epochs'] + 1):
+        t0 = time.time(); model.train(); tsum, seen, gn = 0.0, 0, []
+        for x, y, v in tl:
+            x, y, v = x.to(DEVICE), y.to(DEVICE), v.to(DEVICE); opt.zero_grad(set_to_none=True)
+            with torch.autocast('cuda', enabled=amp): lg = forward_logits(model, x)
+            loss = loss_fn(lg.float(), y, v); scaler.scale(loss).backward(); scaler.unscale_(opt)
+            g = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg['grad_clip'] if cfg['grad_clip'] else 1e9)
+            gn.append(float(g)); scaler.step(opt); scaler.update()
+            tsum += loss.item() * len(x); seen += len(x)
+        model.eval(); vsum = 0.0; TP = FP = FN = 0.0
+        with torch.no_grad():
+            for x, y, v in vl:
+                x, y, v = x.to(DEVICE), y.to(DEVICE), v.to(DEVICE)
+                with torch.autocast('cuda', enabled=amp): lg = forward_logits(model, x)
+                lg = lg.float(); vsum += loss_fn(lg, y, v).item() * len(x)
+                a, b, c = confusion(lg, y, v, cfg['threshold']); TP += a; FP += b; FN += c
+        m = metrics(TP, FP, FN); sched.step(m['Dice'])
+        row = dict(epoch=ep, train_loss=tsum / seen, lr_end=opt.param_groups[0]['lr'], val_loss=vsum / len(va_idx),
+                   val_IoU=m['IoU'], val_Dice=m['Dice'], val_F1=m['Dice'], val_Precision=m['Precision'], val_Recall=m['Recall'],
+                   grad_norm_mean=float(np.mean(gn)), grad_norm_max=float(np.max(gn)), sec=round(time.time() - t0, 1))
+        hist.append(row); pd.DataFrame(hist).to_csv(out / 'history.csv', index=False)
+        print(f"Ep {ep:03d} | tr={row['train_loss']:.4f} va={row['val_loss']:.4f} dice={m['Dice']:.4f} P={m['Precision']:.3f} "
+              f"R={m['Recall']:.3f} | lr={row['lr_end']:.1e} gn={row['grad_norm_mean']:.2f}/{row['grad_norm_max']:.1f} ({row['sec']:.0f}s)")
+        if m['Dice'] > best + cfg['min_delta']:
+            best, bad = m['Dice'], 0; torch.save(model.state_dict(), out / 'best.pt'); print(f"   ↳ best (dice={best:.4f})")
+        else:
+            bad += 1
+            if bad >= cfg['patience']: print(f"Early stopping at epoch {ep}"); break
+    best_ep = int(pd.DataFrame(hist).loc[lambda d: d.val_Dice.idxmax(), 'epoch'])
+    json.dump(dict(fold=k, best_epoch=best_ep, best_val_Dice=best, epochs_run=len(hist)), open(out / 'metrics.json', 'w'), indent=1)
+    del model; torch.cuda.empty_cache()
+    return best
+
+
+# %% Cell 6: Run experiments
+summary = []
+for exp in EXPERIMENTS:
+    cfg = copy.deepcopy(CFG); cfg.update({a: b for a, b in exp.items() if a not in ('name', 'overwrite')})
+    root = OUT_ROOT / exp['name']; root.mkdir(parents=True, exist_ok=True)
+    print("=" * 60 + f"\nExperiment: {exp['name']} → {root}\n" + "=" * 60)
+    for k in cfg['folds']:
+        if (root / f'Fold_{k}' / 'metrics.json').exists() and not exp.get('overwrite', False):
+            print(f"Fold {k} already completed; skipped (overwrite=True to run again)"); continue
+        try:
+            summary.append(dict(experiment=exp['name'], fold=k, best_val_dice=train_fold(k, cfg, root)))
+        except Exception:
+            traceback.print_exc(); print(f"Fold {k} failed; stopping this experiment."); break
+if summary:
+    S_ = pd.DataFrame(summary); print(S_.to_string(index=False)); print(S_.groupby('experiment').best_val_dice.agg(['mean', 'std']))
