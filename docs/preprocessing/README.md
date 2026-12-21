@@ -290,7 +290,58 @@ Each fold contains both original and augmented samples, together with metadata t
 
 This organization supports efficient data loading, sample tracking, and reproducible model training.
 
-## 8. Dataset Organization
+## 8. Data Normalization
+
+### 8.1 Normalization Method
+
+Z-score normalization is applied independently to each of the 13 input channels.
+
+Normalization formula:
+
+**Normalized Value = (Original Value − Mean) / Standard Deviation**
+
+Where:
+- **Original Value:** The initial pixel value.
+- **Mean:** The mean of the corresponding input channel.
+- **Standard Deviation:** The standard deviation of the corresponding input channel.
+
+### 8.2 Fold-Specific Statistics
+
+Normalization statistics are calculated independently for each cross-validation fold.
+
+For each fold, the mean and standard deviation are computed using only valid pixels from the original training patches.
+
+The calculation excludes:
+- Augmented training patches.
+- Invalid input pixels.
+- Pixels labeled as Ignore (255).
+
+This prevents validation and test data from influencing the normalization statistics.
+
+### 8.3 Invalid Pixel Handling
+
+Invalid input pixels are identified using a shared validity mask based on NoData values, non-finite values, and additional Sentinel-2 quality conditions.
+
+After normalization, invalid input pixels are assigned a value of zero.
+
+A corresponding validity mask is used to exclude invalid pixels from loss computation and evaluation metrics.
+
+### 8.4 Statistics Storage and Reproducibility
+
+The normalization statistics are saved separately for each fold in JSON format:
+
+`norm_stats_per_fold/fold_{k}.json`
+
+These files contain:
+- Mean and standard deviation for each input channel.
+- Number of valid pixels.
+- Number of original training patches used.
+- Flood and non-flood pixel counts.
+- Source information.
+
+The same fold-specific normalization statistics are shared across the corresponding model experiments to maintain consistent input preprocessing.
+
+## 9. Dataset Organization
 
 The preprocessed datasets are organized by study area and processing stage.
 
@@ -298,7 +349,7 @@ The patch datasets are stored in HDF5 format, while the original and aligned ras
 
 The extracted patch coordinates and associated metadata are preserved to support spatial visualization, quality assessment, and reproducibility.
 
-## 9. Notes and Limitations
+## 10. Notes and Limitations
 
 - The 10-meter output grid does not imply that all source datasets have a native spatial resolution of 10 meters.
 - Bilinear resampling changes the sampling grid but does not create new spatial information.
