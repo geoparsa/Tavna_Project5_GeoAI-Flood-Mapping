@@ -1,0 +1,328 @@
+# -*- coding: utf-8 -*-
+# =====================================================================
+# Baseline Otsu method for a fair comparison with deep learning models
+# ---------------------------------------------------------------------
+# Differences from the previous code:
+#   1) Parameters (offset, OR/AND rule, slope filter, region growing) are
+#      tuned only on validation patches (patch_split == 1), not on the full reference.
+#   2) The main report is based only on test patches (patch_split == 2),
+#      evaluated once without further tuning.
+#   3) Evaluation pixels are exactly the same valid pixels used by the
+#      deep learning models (file <Region>_groundtruth.tif; 255 = invalid).
+#   4) Output rasters use the same encoding as the other models
+#      (0=TN, 1=TP, 2=FP, 3=FN, 255=NoData)
+#      and are saved in Maps/Otsu.
+# Inputs: the same previous Otsu files + two files in Maps/Reference
+#         created by the raster generation code.
+# =====================================================================
+import gc, sys, subprocess, warnings, itertools
+try:
+    import rasterio
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "-q", "install", "rasterio"], check=False)
+    import rasterio
+import numpy as np
+import pandas as pd
+from pathlib import Path
+from rasterio.warp import reproject, Resampling
+from scipy import ndimage as ndi
+from skimage.filters import threshold_otsu
+
+warnings.filterwarnings("ignore")
+try:
+    from google.colab import drive
+    drive.mount("/content/drive")
+except Exception:
+    pass
+
+# ---------------------------------------------------------------------
+# 1) Settings
+# ---------------------------------------------------------------------
+DRIVE     = Path("/content/drive/MyDrive")
+MAPS_ROOT = DRIVE / "Model" / "Maps"
+REF_DIR   = MAPS_ROOT / "Reference"          # Ground truth and patch_split (created by the raster generation code)
+OUT_DIR   = MAPS_ROOT / "Otsu"               # Output folder (used by the map generation script)
+
+REGIONS = {
+    "Golestan": dict(
+        event="Aq Qala (Golestan) 2019",
+        data_dir=DRIVE / "GeoAI_AqQala_2019_corrected",
+        s1_before="AqQala_S1_pre2_20190227_o137_DESCENDING_A.tif",
+        s1_after="Sentinel1_resample10__flood_GRD_20190329.tif",
+        jrc="JRC_PermanentWater_Binary.tif", slope="AqQala_Slope_10m.tif"),
+    "Khuzestan": dict(
+        event="Dezful (Khuzestan) 2019",
+        data_dir=DRIVE / "GeoAI_Dezful_2019_corrected",
+        s1_before="Sentinel1_pre_GRD_20190225.tif",
+        s1_after="Sentinel1_GRD_20190402.tif",
+        jrc="JRC_PermanentWater_Binary.tif", slope="Slope_Dezful_10m.tif"),
+}
+
+FIXED = dict(SPECKLE_SIZE=3, MIN_OBJECT_PIXELS=20, HIST_BINS=1024,
+             GROW_CHANGE=1.5, GROW_AFTER=2.0,
+             OTSU_EXCLUDE_WATER=False)      # True: exclude permanent water from the Otsu histogram
+
+# Parameter search space (validation patches only)
+GRID = dict(VV_OFF=[-2, -1, 0, 1, 2, 3, 4],
+            VH_OFF=[-2, -1, 0, 1, 2, 3, 4],
+            D_AFTER=[-1.0, 0.0, 1.0, 2.0],
+            RULE=["OR", "AND"],
+            SLOPE_MAX=[0.8, 5.0, 90.0],
+            GROWING=[False, True])
+TOP_K      = 3           # Top candidates from stage A, checked with full spatial processing
+SUBSAMPLE  = 4_000_000   # Number of validation pixels used for faster parameter search
+SEED       = 42
+SAVE       = True
+
+
+# ---------------------------------------------------------------------
+# 2) Helper functions
+# ---------------------------------------------------------------------
+def find_file(name):
+    hits = [p for p in DRIVE.rglob(name) if p.is_file()]
+    return hits[0] if hits else None
+
+def resolve(p):
+    p = Path(p)
+    if p.exists():
+        return p
+    alt = find_file(p.name) or find_file(p.name + ".tif")
+    if alt is None:
+        raise FileNotFoundError(str(p))
+    return alt
+
+def make_aligner(CRS, TRANSFORM, W, H):
+    def align_band(path, band, resampling, dtype="float32", nodata=np.nan, zero_is_invalid=False):
+        out = np.full((H, W), nodata, dtype=dtype)
+        with rasterio.open(path) as src:
+            reproject(source=rasterio.band(src, band), destination=out,
+                      src_transform=src.transform, src_crs=src.crs, src_nodata=src.nodata,
+                      dst_transform=TRANSFORM, dst_crs=CRS, dst_nodata=nodata,
+                      resampling=resampling, init_dest_nodata=True)
+        if dtype == "float32":
+            bad = out <= -9998
+            if zero_is_invalid:
+                bad |= (out == 0)
+            out[bad] = np.nan
+        return out
+    return align_band
+
+def remove_small(mask, min_pixels):
+    if min_pixels <= 1:
+        return mask
+    lab, n = ndi.label(mask)
+    if n == 0:
+        return mask
+    keep = np.bincount(lab.ravel()) >= min_pixels
+    keep[0] = False
+    return keep[lab]
+
+def smooth(arr, valid, size, fill):
+    if size and size > 1:
+        tmp = np.where(valid, arr, fill).astype("float32")
+        tmp = ndi.median_filter(tmp, size=size)
+        tmp[~valid] = np.nan
+        return tmp
+    return arr
+
+def otsu_hist(arr, valid, lo, hi, bins):
+    counts, edges = np.histogram(arr[valid], bins=bins, range=(lo, hi))
+    return float(threshold_otsu(hist=(counts, (edges[:-1] + edges[1:]) / 2)))
+
+def metrics(TP, FP, TN, FN):
+    total = TP + FP + TN + FN
+    acc = (TP + TN) / total if total else np.nan
+    pre = TP / (TP + FP) if TP + FP else 0.0
+    rec = TP / (TP + FN) if TP + FN else 0.0
+    f1 = 2 * TP / (2 * TP + FP + FN) if 2 * TP + FP + FN else 0.0
+    iou = TP / (TP + FP + FN) if TP + FP + FN else 0.0
+    pe = ((TP + FP) * (TP + FN) + (FN + TN) * (FP + TN)) / total ** 2 if total else np.nan
+    kap = (acc - pe) / (1 - pe) if total and pe != 1 else np.nan
+    return dict(TP=TP, FP=FP, TN=TN, FN=FN, Total_pixels=total, Accuracy=round(acc, 4),
+                Precision=round(pre, 4), Recall=round(rec, 4), F1_Dice=round(f1, 4),
+                IoU=round(iou, 4), Kappa=round(kap, 4))
+
+def f1_of(t, p):
+    tp = int(np.count_nonzero(t & p)); fp = int(np.count_nonzero(~t & p)); fn = int(np.count_nonzero(t & ~p))
+    return 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0
+
+
+# ---------------------------------------------------------------------
+# 3) Run one region
+# ---------------------------------------------------------------------
+def run_region(name, cfg):
+    print("\n" + "#" * 70 + f"\n{name}  |  {cfg['event']}\n" + "#" * 70)
+    d = cfg["data_dir"]
+    pth = {k: resolve(d / cfg[k]) for k in ("s1_before", "s1_after", "jrc", "slope")}
+    gt_path = resolve(REF_DIR / f"{name}_groundtruth.tif")
+    sp_path = resolve(REF_DIR / f"{name}_patch_split.tif")
+
+    with rasterio.open(pth["s1_after"]) as src:
+        CRS, TRANSFORM, W, H = src.crs, src.transform, src.width, src.height
+    assert not CRS.is_geographic, "CRS باید تصویرشده (متری) باشد"
+    pix_ha = abs(TRANSFORM.a * TRANSFORM.e) / 10000
+    align = make_aligner(CRS, TRANSFORM, W, H)
+
+    print("خواندن و هم‌تراز کردن رسترها ...")
+    b_vv = align(pth["s1_before"], 1, Resampling.bilinear, zero_is_invalid=True)
+    b_vh = align(pth["s1_before"], 2, Resampling.bilinear, zero_is_invalid=True)
+    a_vv = align(pth["s1_after"], 1, Resampling.bilinear, zero_is_invalid=True)
+    a_vh = align(pth["s1_after"], 2, Resampling.bilinear, zero_is_invalid=True)
+    jrc = align(pth["jrc"], 1, Resampling.nearest, dtype="uint8", nodata=255)
+    slope = align(pth["slope"], 1, Resampling.bilinear); slope[slope < 0] = np.nan
+    gt = align(gt_path, 1, Resampling.nearest, dtype="uint8", nodata=255)
+    split = align(sp_path, 1, Resampling.nearest, dtype="uint8", nodata=255)
+    with rasterio.open(gt_path) as s:
+        print("شبکه‌ی groundtruth با شبکه‌ی Sentinel-1 یکی است:",
+              s.transform == TRANSFORM and s.width == W and s.height == H)
+
+    # ---- Evaluation pixels = the same valid pixels used by the deep learning models
+    valid_dl = (gt == 0) | (gt == 1)
+    truth = gt == 1
+    is_val, is_test = (split == 1), (split == 2)
+    eval_val, eval_test = valid_dl & is_val, valid_dl & is_test
+    print(f"پیکسل معتبر: اعتبارسنجی {int(eval_val.sum()):,} | آزمون {int(eval_test.sum()):,}")
+    if eval_val.sum() == 0 or eval_test.sum() == 0:
+        raise ValueError("پچ‌های اعتبارسنجی یا آزمون پیدا نشد؛ مقدارهای patch_split را بررسی کنید: "
+                         f"{np.unique(split)}")
+
+    # ---- Change detection, valid pixels, and speckle filtering
+    ch_vv, ch_vh = a_vv - b_vv, a_vh - b_vh
+    del b_vv, b_vh; gc.collect()
+    valid_s1 = np.isfinite(ch_vv) & np.isfinite(ch_vh) & np.isfinite(a_vv) & np.isfinite(a_vh)
+    valid_pred = valid_s1 & (jrc != 255) & np.isfinite(slope)
+    water = jrc == 1
+    miss = int((valid_dl & ~valid_pred).sum())
+    print(f"پیکسل‌های معتبر مدل‌های عمیق که اتسو داده ندارد (غیرسیلاب فرض می‌شوند): {miss:,} "
+          f"({100 * miss / max(int(valid_dl.sum()), 1):.2f}%)")
+    S = FIXED["SPECKLE_SIZE"]
+    if S:
+        ch_vv = smooth(ch_vv, valid_s1, S, 0.0); ch_vh = smooth(ch_vh, valid_s1, S, 0.0)
+        a_vv = smooth(a_vv, valid_s1, S, -10.0); a_vh = smooth(a_vh, valid_s1, S, -17.0)
+    gc.collect()
+
+    # ---- Otsu thresholds (no labels are used, so there is no data leakage)
+    hv = valid_pred & ~water if FIXED["OTSU_EXCLUDE_WATER"] else valid_pred
+    B = FIXED["HIST_BINS"]
+    T_CH_VV = otsu_hist(ch_vv, hv, -30, 30, B); T_CH_VH = otsu_hist(ch_vh, hv, -30, 30, B)
+    T_AF_VV = otsu_hist(a_vv, hv, -35, 5, B);   T_AF_VH = otsu_hist(a_vh, hv, -40, 0, B)
+    print(f"Otsu (dB): change VV {T_CH_VV:.3f} | VH {T_CH_VH:.3f} | after VV {T_AF_VV:.3f} | VH {T_AF_VH:.3f}")
+
+    # ---- Full processing pipeline (including spatial processing) for one parameter set
+    def pipeline(p):
+        def build(g=0.0, ga=0.0):
+            dvv = ch_vv < T_CH_VV + p["VV_OFF"] + g
+            dvh = ch_vh < T_CH_VH + p["VH_OFF"] + g
+            drop = (dvv | dvh) if p["RULE"] == "OR" else (dvv & dvh)
+            m = drop & (a_vv < T_AF_VV + p["D_AFTER"] + ga) & (a_vh < T_AF_VH + p["D_AFTER"] + ga)
+            m &= ~water & (slope <= p["SLOPE_MAX"]) & valid_pred
+            return m
+        seed = remove_small(build(), FIXED["MIN_OBJECT_PIXELS"])
+        if not p["GROWING"]:
+            return seed
+        lab, n = ndi.label(build(FIXED["GROW_CHANGE"], FIXED["GROW_AFTER"]))
+        ids = np.unique(lab[seed]); ids = ids[ids > 0]
+        keep = np.zeros(n + 1, dtype=bool); keep[ids] = True
+        out = remove_small(keep[lab] | seed, FIXED["MIN_OBJECT_PIXELS"])
+        del lab; gc.collect()
+        return out
+
+    # ---- Stage A: Fast search on a sample of validation pixels (without spatial processing)
+    rng = np.random.default_rng(SEED)
+    idx = np.flatnonzero(eval_val.ravel())
+    if idx.size > SUBSAMPLE:
+        idx = rng.choice(idx, SUBSAMPLE, replace=False)
+    cv, ch, av, ah = (x.ravel()[idx] for x in (ch_vv, ch_vh, a_vv, a_vh))
+    sl = slope.ravel()[idx]; ok = (valid_pred & ~water).ravel()[idx]; t = truth.ravel()[idx]
+    dvv = {o: cv < T_CH_VV + o for o in GRID["VV_OFF"]}
+    dvh = {o: ch < T_CH_VH + o for o in GRID["VH_OFF"]}
+    dark = {x: (av < T_AF_VV + x) & (ah < T_AF_VH + x) for x in GRID["D_AFTER"]}
+    slok = {s: sl <= s for s in GRID["SLOPE_MAX"]}
+    rows = []
+    for vo, ho, da, rule, sm in itertools.product(GRID["VV_OFF"], GRID["VH_OFF"], GRID["D_AFTER"],
+                                                  GRID["RULE"], GRID["SLOPE_MAX"]):
+        drop = (dvv[vo] | dvh[ho]) if rule == "OR" else (dvv[vo] & dvh[ho])
+        pr = drop & dark[da] & slok[sm] & ok
+        rows.append((f1_of(t, pr), vo, ho, da, rule, sm))
+    rows.sort(key=lambda r: -r[0])
+    print(f"مرحله A: {len(rows)} ترکیب بررسی شد | بهترین F1 اعتبارسنجی (نمونه) = {rows[0][0]:.4f}")
+    del cv, ch, av, ah, sl, ok, t, dvv, dvh, dark, slok; gc.collect()
+
+    # ---- Stage B: Check the best candidates with full spatial processing (with/without region growing)
+    best = None
+    tv = truth[eval_val]
+    for f1a, vo, ho, da, rule, sm in rows[:TOP_K]:
+        for grow in GRID["GROWING"]:
+            p = dict(VV_OFF=vo, VH_OFF=ho, D_AFTER=da, RULE=rule, SLOPE_MAX=sm, GROWING=grow)
+            fl = pipeline(p)
+            f1v = f1_of(tv, fl[eval_val])
+            print(f"  {p} -> F1 اعتبارسنجی {f1v:.4f}")
+            if best is None or f1v > best[0]:
+                best = (f1v, p, fl)
+            else:
+                del fl
+            gc.collect()
+    f1_val, P, flood = best
+    print(f"\nپارامترهای انتخاب‌شده (فقط از اعتبارسنجی): {P} | F1 اعتبارسنجی {f1_val:.4f}")
+
+    # ---- Evaluation: test is the main report; validation is shown for comparison only
+    def conf(m):
+        tt, pp = truth[m], flood[m]
+        TP = int(np.count_nonzero(tt & pp)); FP = int(np.count_nonzero(~tt & pp))
+        FN = int(np.count_nonzero(tt & ~pp)); TN = int(tt.size - TP - FP - FN)
+        return TP, FP, TN, FN
+    c_test, c_val = conf(eval_test), conf(eval_val)
+    res = []
+    for label, c in (("Test", c_test), ("Validation (used for tuning)", c_val)):
+        r = dict(Region=name, Split=label, **metrics(*c),
+                 Detected_area_ha=round((c[0] + c[1]) * pix_ha, 1), Reference_area_ha=round((c[0] + c[3]) * pix_ha, 1))
+        res.append(r)
+    print(pd.DataFrame(res).to_string(index=False))
+
+    params = pd.DataFrame({"Parameter": ["Region", "Tuned on", "Reported on", "Otsu change VV", "Otsu change VH",
+                                         "Otsu after VV", "Otsu after VH", "VV_OFF", "VH_OFF", "D_AFTER", "RULE",
+                                         "SLOPE_MAX", "GROWING", "Median filter", "Min object px", "Pixel size (m)",
+                                         "CRS", "Search combos (stage A)", "Seed"],
+                           "Value": [name, "validation patches (patch_split=1)", "test patches (patch_split=2)",
+                                     round(T_CH_VV, 4), round(T_CH_VH, 4), round(T_AF_VV, 4), round(T_AF_VH, 4),
+                                     P["VV_OFF"], P["VH_OFF"], P["D_AFTER"], P["RULE"], P["SLOPE_MAX"], P["GROWING"],
+                                     FIXED["SPECKLE_SIZE"], FIXED["MIN_OBJECT_PIXELS"], round(TRANSFORM.a, 2),
+                                     str(CRS), len(rows), SEED]})
+
+    if SAVE:
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        eval_all = valid_dl & (is_val | is_test)       # Same pixels used in the deep learning model maps
+        binary = np.full((H, W), 255, np.uint8); binary[eval_all] = flood[eval_all].astype(np.uint8)
+        err = np.full((H, W), 255, np.uint8)
+        err[eval_all & ~truth & ~flood] = 0; err[eval_all & truth & flood] = 1
+        err[eval_all & ~truth & flood] = 2;  err[eval_all & truth & ~flood] = 3
+        prof = dict(driver="GTiff", dtype="uint8", count=1, width=W, height=H, crs=CRS, transform=TRANSFORM,
+                    nodata=255, compress="lzw", tiled=True, blockxsize=256, blockysize=256)
+        for suffix, arr in (("binary", binary), ("error", err)):
+            with rasterio.open(OUT_DIR / f"Otsu_{name}_{suffix}.tif", "w", **prof) as dst:
+                dst.write(arr, 1)
+        pd.DataFrame(res).to_csv(OUT_DIR / f"Otsu_{name}_Metrics.csv", index=False, encoding="utf-8-sig")
+        params.to_csv(OUT_DIR / f"Otsu_{name}_Parameters.csv", index=False, encoding="utf-8-sig")
+        print("ذخیره شد در:", OUT_DIR)
+    del flood; gc.collect()
+    return res, c_test
+
+
+# ---------------------------------------------------------------------
+# 4) Run all regions and summarize test results
+# ---------------------------------------------------------------------
+def main():
+    all_rows, pooled = [], np.zeros(4, dtype=np.int64)
+    for name, cfg in REGIONS.items():
+        res, c_test = run_region(name, cfg)
+        all_rows += res; pooled += np.array(c_test)
+    pr = dict(Region="Both (pooled)", Split="Test", **metrics(*[int(x) for x in pooled]))
+    print("\n" + "=" * 70 + "\nجمع‌بندی آزمون (دو منطقه با هم)\n" + "=" * 70)
+    print(pd.DataFrame([pr]).to_string(index=False))
+    if SAVE:
+        pd.DataFrame(all_rows + [pr]).to_csv(OUT_DIR / "Otsu_Metrics_all.csv", index=False, encoding="utf-8-sig")
+        print("جدول کلی:", OUT_DIR / "Otsu_Metrics_all.csv")
+
+
+if __name__ == "__main__":
+    main()
