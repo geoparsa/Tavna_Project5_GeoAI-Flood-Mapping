@@ -1,0 +1,395 @@
+# -*- coding: utf-8 -*-
+"""
+make_flood_maps.py
+==================
+Create publication-quality (Q1) maps from model output rasters.
+
+Outputs (for each region):
+  1) For each model: a three-panel figure (a) probability (b) binary (c) error (TP/TN/FP/FN)
+  2) Binary map comparison: reference + all models
+  3) Probability map comparison: all models + reference
+  4) Error map comparison: all models
+  5) (Optional) Zoomed views (ZOOMS) for binary and error maps: rows = zoom areas, columns = models
+
+Requirements: pip install rasterio
+"""
+import os, sys, math, warnings
+import numpy as np
+import rasterio
+from rasterio.windows import Window, from_bounds, bounds as win_bounds
+from rasterio.enums import Resampling
+
+import matplotlib
+if "google.colab" not in sys.modules:
+    matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap, BoundaryNorm, Normalize
+from matplotlib.cm import ScalarMappable
+from matplotlib.patches import Patch, Rectangle
+from matplotlib.ticker import MaxNLocator, FuncFormatter
+
+warnings.filterwarnings("ignore")
+
+# =====================================================================
+#                      1) SETTINGS (EDIT THIS SECTION ONLY)
+# =====================================================================
+REGION  = "Khuzestan"                         # Used in output file names
+OUT_DIR = "/content/drive/MyDrive/Model/Maps/Figures"
+
+# Map folders: the same structure created by the raster generation script (maps_with_terramind.py):
+#   Maps/<model_folder>/<tag>_<region>_binary.tif | _probability.tif | _error.tif
+MAPS_ROOT = "/content/drive/MyDrive/Model/Maps"
+# Display name in the figure -> (model folder, tag used in file names)
+MODEL_LIST = {
+    "Otsu":             ("Otsu",             "Otsu"),     # Baseline method (no probability map)
+    "U-Net":            ("UNet",             "UNet"),
+    "DeepLabV3+":       ("DeepLabV3plus",    "DeepLabV3plus"),
+    "SegFormer":        ("SegFormer",        "SegFormer"),
+    "TerraMind-Frozen": ("TerraMind-Frozen", "TerraMind-Frozen"),
+    "TerraMind-Full":   ("TerraMind-Full",   "TerraMind-Full"),
+}
+
+def build_models():
+    out = {}
+    for disp, (folder, tag) in MODEL_LIST.items():
+        b = os.path.join(MAPS_ROOT, folder, f"{tag}_{REGION}")
+        d = {"prob": b + "_probability.tif", "binary": b + "_binary.tif", "error": b + "_error.tif"}
+        if not os.path.exists(d["prob"]):      # Optional probability map, as in Otsu
+            d.pop("prob")
+        if all(os.path.exists(v) for v in d.values()):
+            out[disp] = d
+        else:
+            print(f"[رد شد] فایل‌های {disp} / {REGION} پیدا نشد: {b}_*.tif")
+    return out
+
+MODELS = {}   # Created from MODEL_LIST in run_all (can also be filled manually)
+
+# Error raster codes from the raster generation script: 0=TN, 1=TP, 2=FP, 3=FN, NoData=255
+CODES = {"TN": 0, "TP": 1, "FP": 2, "FN": 3}
+
+# Optional zoom areas: name -> (xmin, ymin, xmax, ymax) using raster coordinates (meters, UTM)
+# Example: ZOOMS = {"A": (310000, 4130000, 325000, 4142000), "B": (...)}
+ZOOMS = {}
+
+MAX_PX       = 2400        # Maximum display size (for speed). Higher values show more detail
+DPI          = 300
+FORMATS      = ("png", "pdf")
+FIG_WIDTH_IN = 7.2         # Width for two-column figures in most journals (~183 mm)
+NCOLS        = 3           # Number of columns in comparison figures
+SHOW_METRICS = False       # True: show F1 and IoU on error maps (calculated from the error raster)
+SHOW_INLINE  = True        # Display figures in Colab
+
+# Colors (colorblind-friendly - Okabe-Ito palette)
+C_FLOOD, C_NOFLOOD = "#0072B2", "#EFEFE9"
+C_TP, C_TN, C_FP, C_FN = "#0072B2", "#E6E6E6", "#CC79A7", "#D55E00"
+PROB_CMAP = "YlGnBu"
+
+plt.rcParams.update({
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Arial", "Liberation Sans", "DejaVu Sans"],
+    "pdf.fonttype": 42, "ps.fonttype": 42,
+})
+
+ERR_ORDER = ["TP", "TN", "FP", "FN"]
+ERR_NAMES = {"TP": "True positive (TP)", "TN": "True negative (TN)",
+             "FP": "False positive (FP)", "FN": "False negative (FN)"}
+
+
+# =====================================================================
+#                              2) READING DATA
+# =====================================================================
+def inspect_rasters():
+    """Print unique values and NoData values for each raster to help verify CODES."""
+    for name, d in MODELS.items():
+        for k, p in d.items():
+            try:
+                with rasterio.open(p) as s:
+                    a = s.read(1, out_shape=(min(s.height, 1500), min(s.width, 1500)),
+                               resampling=Resampling.nearest)
+                    u = np.unique(a[np.isfinite(a)])
+                    u = u if k != "prob" else (float(u.min()), float(u.max()))
+                    print(f"{name:18s} {k:7s} crs={s.crs} res={s.res} nodata={s.nodata} values={u}")
+            except Exception as e:
+                print(f"{name:18s} {k:7s} !! {e}")
+
+
+def read_raster(path, kind, bounds=None, max_px=MAX_PX):
+    """kind: prob | binary | error. Returns a dict with arr=masked, ext=(l,r,b,t), crs=..."""
+    with rasterio.open(path) as src:
+        full = Window(0, 0, src.width, src.height)
+        if bounds is None:
+            win = full
+        else:
+            w = from_bounds(*bounds, transform=src.transform)
+            win = Window(math.floor(w.col_off), math.floor(w.row_off),
+                         math.ceil(w.width), math.ceil(w.height)).intersection(full)
+        scale = 1.0 if max_px is None else min(1.0, max_px / max(win.width, win.height))
+        oh, ow = max(1, int(win.height * scale)), max(1, int(win.width * scale))
+        rs = Resampling.bilinear if kind == "prob" else Resampling.mode
+        a = src.read(1, window=win, out_shape=(oh, ow), resampling=rs).astype("float32")
+        l, b, r, t = win_bounds(win, src.transform)
+        nod, crs = src.nodata, src.crs
+    ok = np.isfinite(a)
+    if nod is not None:
+        ok &= (a != nod)
+    if kind == "prob":
+        ok &= (a >= -1e-3) & (a <= 1 + 1e-3)
+        arr = np.ma.masked_where(~ok, np.clip(a, 0, 1))
+    elif kind == "binary":
+        ok &= np.isin(a, [0, 1])
+        arr = np.ma.masked_where(~ok, a)
+    else:  # Error map -> indices 0..3 in ERR_ORDER
+        idx = np.full(a.shape, -1, dtype="int16")
+        for i, key in enumerate(ERR_ORDER):
+            idx[a == CODES[key]] = i
+        arr = np.ma.masked_where(idx < 0, idx)
+    return {"arr": arr, "ext": (l, r, b, t), "crs": crs}
+
+
+def reference_from_error(err):
+    """Reference (ground truth) = TP or FN -> binary raster"""
+    e = err["arr"]
+    tp, fn = ERR_ORDER.index("TP"), ERR_ORDER.index("FN")
+    ref = np.where((e.data == tp) | (e.data == fn), 1, 0)
+    return {"arr": np.ma.masked_where(np.ma.getmaskarray(e), ref), "ext": err["ext"], "crs": err["crs"]}
+
+
+def metrics_from_error(path):
+    d = read_raster(path, "error", max_px=None)["arr"]
+    c = {k: int(((d.data == i) & ~np.ma.getmaskarray(d)).sum()) for i, k in enumerate(ERR_ORDER)}
+    f1 = 2 * c["TP"] / max(2 * c["TP"] + c["FP"] + c["FN"], 1)
+    iou = c["TP"] / max(c["TP"] + c["FP"] + c["FN"], 1)
+    return f1, iou
+
+
+# =====================================================================
+#                            3) PLOTTING TOOLS
+# =====================================================================
+def _cmap(kind):
+    if kind == "prob":
+        cm = plt.get_cmap(PROB_CMAP).copy(); norm = Normalize(0, 1)
+    elif kind == "binary":
+        cm = ListedColormap([C_NOFLOOD, C_FLOOD]); norm = Normalize(0, 1)
+    else:
+        cm = ListedColormap([C_TP, C_TN, C_FP, C_FN])
+        norm = BoundaryNorm([-.5, .5, 1.5, 2.5, 3.5], 4)
+    cm = cm.copy(); cm.set_bad((1, 1, 1, 0))
+    return cm, norm
+
+
+def draw(ax, d, kind):
+    cm, norm = _cmap(kind)
+    ax.imshow(d["arr"], cmap=cm, norm=norm, extent=d["ext"], origin="upper",
+              interpolation="nearest", zorder=1)
+
+
+def style_axes(ax, ext, crs, left=True, bottom=True, xlabel=False, ylabel=False, nyt=4):
+    l, r, b, t = ext
+    ax.set_xlim(l, r); ax.set_ylim(b, t); ax.set_aspect("equal")
+    ax.xaxis.set_major_locator(MaxNLocator(3)); ax.yaxis.set_major_locator(MaxNLocator(nyt))
+    proj = crs is not None and crs.is_projected
+    f = (lambda v, _: f"{v/1000:.0f}") if proj else (lambda v, _: f"{v:.2f}°")
+    ax.xaxis.set_major_formatter(FuncFormatter(f)); ax.yaxis.set_major_formatter(FuncFormatter(f))
+    ax.tick_params(labelsize=5.5, length=2, width=.5, pad=1.5,
+                   labelbottom=bottom, labelleft=left)
+    for lab in ax.get_yticklabels():
+        lab.set_rotation(90); lab.set_va("center")
+    for s in ax.spines.values():
+        s.set_linewidth(.6)
+    if xlabel: ax.set_xlabel("Easting (km)" if proj else "Longitude", fontsize=6, labelpad=1.5)
+    if ylabel: ax.set_ylabel("Northing (km)" if proj else "Latitude", fontsize=6, labelpad=1.5)
+
+
+def add_scalebar(ax, ext, crs):
+    if crs is None or not crs.is_projected:
+        return
+    l, r, b, t = ext; w, h = r - l, t - b
+    nice = [1, 2, 5, 10, 20, 25, 50, 100, 200]
+    L = max([n for n in nice if n * 1000 <= 0.3 * w] or [1]) * 1000
+    x0, y0, bh = l + .04 * w, b + .05 * h, .014 * h
+    for i in range(4):
+        ax.add_patch(Rectangle((x0 + i * L / 4, y0), L / 4, bh, fc="k" if i % 2 == 0 else "w",
+                               ec="k", lw=.4, zorder=6))
+    for x, s in [(x0, "0"), (x0 + L, f"{L/1000:g} km")]:
+        ax.text(x, y0 + bh * 1.9, s, ha="center", va="bottom", fontsize=5.5, zorder=6)
+
+
+def add_north(ax):
+    ax.annotate("", xy=(.92, .92), xytext=(.92, .80), xycoords="axes fraction",
+                arrowprops=dict(arrowstyle="-|>", lw=1, color="k", mutation_scale=7), zorder=6)
+    ax.text(.92, .93, "N", transform=ax.transAxes, ha="center", va="bottom",
+            fontsize=7, fontweight="bold", zorder=6)
+
+
+def add_zoom_boxes(ax, zooms):
+    for name, (x0, y0, x1, y1) in zooms.items():
+        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, ec="k", lw=.8, zorder=7))
+        ax.text(x0, y1, name, fontsize=6.5, fontweight="bold", ha="left", va="bottom", zorder=8,
+                bbox=dict(fc="w", ec="none", pad=.6, alpha=.85))
+
+
+def make_legend(ax_leg, kinds, ncol_err=4):
+    ax_leg.axis("off")
+    n = len(kinds); slot = 1.0 / n
+    for i, k in enumerate(kinds):
+        x0 = i * slot
+        if k == "prob":
+            cax = ax_leg.inset_axes([x0 + .18 * slot, .58, .64 * slot, .20])
+            cb = plt.colorbar(ScalarMappable(Normalize(0, 1), plt.get_cmap(PROB_CMAP)),
+                              cax=cax, orientation="horizontal", ticks=[0, .25, .5, .75, 1])
+            cb.ax.tick_params(labelsize=6, length=2, width=.5, pad=1.5)
+            cb.outline.set_linewidth(.5)
+            cb.ax.set_xticklabels(["0", "0.25", "0.5", "0.75", "1"])
+            cb.set_label("Predicted flood probability", fontsize=6.5, labelpad=2)
+        else:
+            if k == "binary":
+                hs = [Patch(fc=C_FLOOD, ec="k", lw=.4, label="Flood"),
+                      Patch(fc=C_NOFLOOD, ec="k", lw=.4, label="Non-flood")]
+            else:
+                col = {"TP": C_TP, "TN": C_TN, "FP": C_FP, "FN": C_FN}
+                hs = [Patch(fc=col[c], ec="k", lw=.4, label=ERR_NAMES[c]) for c in ERR_ORDER]
+            lg = ax_leg.legend(handles=hs, loc="center", bbox_to_anchor=(x0 + slot / 2, .5),
+                               ncol=(ncol_err if k == "error" else len(hs)), frameon=False, fontsize=6.5, handlelength=1.4,
+                               handleheight=.9, columnspacing=1.2, handletextpad=.5)
+            ax_leg.add_artist(lg)
+
+
+def _save(fig, stem):
+    os.makedirs(OUT_DIR, exist_ok=True)
+    for f in FORMATS:
+        p = os.path.join(OUT_DIR, f"{REGION}_{stem}.{f}")
+        fig.savefig(p, dpi=DPI, bbox_inches="tight", facecolor="white")
+        print("saved:", p)
+    if SHOW_INLINE and "google.colab" in sys.modules:
+        plt.show()
+    plt.close(fig)
+
+
+def _letters(i):
+    return f"({chr(97 + i)})"
+
+
+# =====================================================================
+#                              4) FIGURES
+# =====================================================================
+def grid_figure(panels, kind_legend, stem, ext, crs, ncols=NCOLS, zooms=None,
+                suptitle=None, kinds_for_panels=None, extra_text=None, legend_per_panel=False):
+    """panels: list of (title, data, kind)"""
+    n = len(panels); ncols = min(ncols, n); nrows = math.ceil(n / ncols)
+    l, r, b, t = ext; ar = (t - b) / (r - l)
+    pw = (FIG_WIDTH_IN - .55 - .12 * (ncols - 1)) / ncols
+    ph = pw * ar
+    H = nrows * (ph + .28) + .75 + (.2 if suptitle else 0)
+    fig = plt.figure(figsize=(FIG_WIDTH_IN, H))
+    gs = fig.add_gridspec(nrows + 1, ncols, height_ratios=[ph] * nrows + [.5 if not legend_per_panel else .45],
+                          left=.055, right=.995, top=1 - (.3 if suptitle else .1) / H, bottom=.01,
+                          wspace=.12, hspace=.3)
+    for i, (title, d, kind) in enumerate(panels):
+        rr, cc = divmod(i, ncols)
+        ax = fig.add_subplot(gs[rr, cc])
+        draw(ax, d, kind)
+        last_row = (rr == nrows - 1) or (i + ncols >= n)
+        style_axes(ax, ext, crs, left=(cc == 0), bottom=last_row,
+                   xlabel=last_row, ylabel=(cc == 0))
+        ax.set_title(f"{_letters(i)} {title}", loc="left", fontsize=7.5, fontweight="bold", pad=3)
+        if zooms:
+            add_zoom_boxes(ax, zooms)
+        if i == 0:
+            add_scalebar(ax, ext, crs); add_north(ax)
+        if extra_text and extra_text.get(i):
+            ax.text(.98, .03, extra_text[i], transform=ax.transAxes, ha="right", va="bottom",
+                    fontsize=6, zorder=9, bbox=dict(fc="w", ec="none", alpha=.85, pad=1.2))
+    if legend_per_panel:   # Each map has its own legend below it
+        for c, (_, _, kd) in enumerate(panels):
+            make_legend(fig.add_subplot(gs[nrows, c]), [kd], ncol_err=2)
+    else:
+        make_legend(fig.add_subplot(gs[nrows, :]), kind_legend)
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=9, fontweight="bold", y=1.0)
+    _save(fig, stem)
+
+
+def zoom_figure(kind, stem, ref_path_err, names, zooms):
+    """Rows = zoom areas, columns = reference + models"""
+    cols = ["Reference"] + names
+    nc, nr = len(cols), len(zooms)
+    pw = (FIG_WIDTH_IN - .5 - .06 * (nc - 1)) / nc
+    first = next(iter(zooms.values()))
+    ar = (first[3] - first[1]) / (first[2] - first[0])
+    ph = pw * ar
+    H = nr * (ph + .25) + .8
+    fig = plt.figure(figsize=(FIG_WIDTH_IN, H))
+    gs = fig.add_gridspec(nr + 1, nc, height_ratios=[ph] * nr + [.5], left=.045, right=.995,
+                          top=1 - .22 / H, bottom=.01, wspace=.06, hspace=.22)
+    for ri, (zn, zb) in enumerate(zooms.items()):
+        ref = reference_from_error(read_raster(ref_path_err, "error", bounds=zb, max_px=1400))
+        for ci, cname in enumerate(cols):
+            ax = fig.add_subplot(gs[ri, ci])
+            if ci == 0:
+                d, k = ref, "binary"
+                if kind == "error":
+                    d = ref
+            else:
+                d = read_raster(MODELS[cname][kind], kind, bounds=zb, max_px=1400); k = kind
+            draw(ax, d, "binary" if ci == 0 else k)
+            style_axes(ax, d["ext"], d["crs"], left=(ci == 0), bottom=(ri == nr - 1),
+                       xlabel=(ri == nr - 1 and ci == nc // 2), ylabel=False, nyt=3)
+            if ri == 0:
+                ax.set_title(f"{_letters(ci)} {cname}", loc="left", fontsize=7, fontweight="bold", pad=3)
+            if ci == 0:
+                ax.text(.03, .97, zn, transform=ax.transAxes, ha="left", va="top", fontsize=8,
+                        fontweight="bold", bbox=dict(fc="w", ec="k", lw=.5, pad=1.5), zorder=9)
+            if ri == nr - 1 and ci == 0:
+                add_scalebar(ax, d["ext"], d["crs"])
+    leg = ["binary", "error"] if kind == "error" else ["binary"]
+    make_legend(fig.add_subplot(gs[nr, :]), leg if kind == "error" else ["binary"])
+    _save(fig, stem)
+
+
+def run_all():
+    global MODELS
+    if not MODELS:
+        MODELS = build_models()
+    names = list(MODELS)
+    print("خواندن رسترها ...")
+    data = {n: {k: read_raster(p, k) for k, p in d.items()} for n, d in MODELS.items()}
+    first = names[0]
+    ext, crs = data[first]["error"]["ext"], data[first]["error"]["crs"]
+    ref = reference_from_error(data[first]["error"])
+    mets = {n: metrics_from_error(MODELS[n]["error"]) for n in names} if SHOW_METRICS else {}
+
+    # --- 1) Three-panel figure for each model
+    for n in names:
+        has_p = "prob" in data[n]
+        panels = ([("Probability map", data[n]["prob"], "prob")] if has_p else []) + [
+                  ("Binary classification", data[n]["binary"], "binary"),
+                  ("Prediction error", data[n]["error"], "error")]
+        extra = {len(panels) - 1: f"F1 = {mets[n][0]:.3f} | IoU = {mets[n][1]:.3f}"} if SHOW_METRICS else None
+        grid_figure(panels, [k for _, _, k in panels], f"{n.replace(' ', '_')}_prob_binary_error",
+                    ext, crs, ncols=len(panels), suptitle=f"{n} – {REGION}", extra_text=extra,
+                    legend_per_panel=True)
+
+    # --- 2) Binary map comparison
+    grid_figure([("Reference", ref, "binary")] + [(n, data[n]["binary"], "binary") for n in names],
+                ["binary"], "compare_binary", ext, crs, ncols=(4 if len(names) == 6 else NCOLS),
+                zooms=ZOOMS or None)
+
+    # --- 3) Probability map comparison (reference is the last panel)
+    grid_figure([(n, data[n]["prob"], "prob") for n in names if "prob" in data[n]] + [("Reference", ref, "binary")],
+                ["prob", "binary"], "compare_probability", ext, crs, zooms=ZOOMS or None)
+
+    # --- 4) Error map comparison
+    extra = {i: f"F1 = {mets[n][0]:.3f} | IoU = {mets[n][1]:.3f}" for i, n in enumerate(names)} if SHOW_METRICS else None
+    grid_figure([(n, data[n]["error"], "error") for n in names], ["error"], "compare_error",
+                ext, crs, zooms=ZOOMS or None, extra_text=extra)
+
+    # --- 5) Zoomed views
+    if ZOOMS:
+        zoom_figure("binary", "zoom_binary", MODELS[first]["error"], names, ZOOMS)
+        zoom_figure("error", "zoom_error", MODELS[first]["error"], names, ZOOMS)
+    print("تمام شد.")
+
+
+if __name__ == "__main__":
+    # inspect_rasters()   # Run once first to verify the CODES values
+    run_all()
