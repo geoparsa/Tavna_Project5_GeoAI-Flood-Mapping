@@ -1,0 +1,269 @@
+# =====================================================================
+# U-Net
+# - All settings (LR, Weight Decay, etc.) are defined in CFG and EXPERIMENTS.
+# - Each experiment is saved in a separate folder: OUT_ROOT / <name> / fold_k /
+# - Main updates: shared validity mask, fold-specific normalization statistics
+#   from training data only, pos_weight, threshold >=, epoch history and AMP.
+# =====================================================================
+
+# %% Cell 1: Drive
+from google.colab import drive
+drive.mount('/content/drive')
+
+# %% Cell 2: Settings
+import os, json, random, time, shutil, copy
+from pathlib import Path
+import numpy as np, pandas as pd, h5py
+import torch, torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+
+BASE    = Path('/content/drive/MyDrive/Train_Test_validation_fixed')
+AUG_DIR = BASE / 'Augmented_Folds'
+OUT_ROOT = Path('/content/drive/MyDrive/Model/UNet/second_train')      # Each experiment gets its own folder
+STATS_DIR = Path('/content/drive/MyDrive/Model/norm_stats_per_fold')   # Shared by all three models
+
+# ---- Default settings (can be changed for each experiment) ----
+CFG = dict(
+    lr=1e-4,
+    weight_decay=1e-4,
+    epochs=100,
+    patience=15,             # Early stopping based on Val Pixel Dice
+    min_delta=1e-4,          # Minimum improvement to update the best score
+    batch_size=8,
+    base_filters=32,
+    depth=4,
+    grad_clip=1.0,           # None = no gradient clipping
+    sched_factor=0.5,        # ReduceLROnPlateau based on Val Dice
+    sched_patience=5,
+    pos_weight="auto",       # "auto" = calculate neg/pos from the training data
+    pos_weight_max=30.0,
+    dice_mode="batch",       # "batch" or "per_patch"
+    online_aug=False,        # True = random flips and 90-degree rotations on training patches
+    threshold=0.5,           # Validation threshold during training (>=)
+    seed=42,
+    folds=[1, 2, 3, 4, 5],
+)
+
+# ---- Experiments: each entry runs all five folds ----
+EXPERIMENTS = [
+    dict(name="lr1e-4", lr=1e-4),
+    # dict(name="lr1e-3", lr=1e-3),
+    # dict(name="lr1e-4_aug", lr=1e-4, online_aug=True),
+]
+
+NODATA_TH, LABEL_IGNORE, LABEL_FLOOD = -9000.0, 255, 1
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print("Device:", device)
+assert device.type == 'cuda', "Runtime must use a GPU"
+
+
+def set_seed(s):
+    random.seed(s); np.random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)
+
+
+# %% Cell 3: Validity mask, normalization statistics and pos_weight
+def invalid_input_pixels(x):          # Raw input with shape (13,H,W), before normalization
+    nodata = (~np.isfinite(x) | (x < NODATA_TH)).any(axis=0)
+    s2 = x[7:13]
+    return (nodata
+            | (s2 == 0).all(axis=0)        # Missing Sentinel-2 data
+            | (x[10] <= 0)                 # Invalid B8 values
+            | (s2 < -0.05).any(axis=0))    # Negative reflectance values
+
+
+def local_h5(fold_k):
+    src = AUG_DIR / f'fold_{fold_k}_augmented.h5'
+    dst = Path('/content') / src.name
+    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+        print(f"Copying {src.name} ..."); shutil.copy(str(src), str(dst))
+    return dst
+
+
+def load_manifest(fold_k):
+    df = pd.read_csv(AUG_DIR / f'fold_{fold_k}_augmented_manifest.csv')
+    df['split'] = df['split'].astype(str).str.strip().str.lower()
+    return df
+
+
+def fold_stats(fold_k, h5_path, df):
+    """Calculate band statistics and pos_weight using valid pixels from original training patches only. Results are cached."""
+    STATS_DIR.mkdir(parents=True, exist_ok=True)
+    p = STATS_DIR / f'fold_{fold_k}.json'
+    if p.exists():
+        return json.load(open(p))
+    idx = df[(df.split == 'train') & (df.is_augmented == 0)]['output_index'].astype(int).values
+    s = np.zeros(13, np.float64); ss = np.zeros(13, np.float64); n = 0; npos = nneg = 0
+    with h5py.File(h5_path, 'r') as f:
+        for i in idx:
+            x = f['X'][int(i)].astype(np.float32); y = np.squeeze(f['Y'][int(i)])
+            valid = ~invalid_input_pixels(x) & (y != LABEL_IGNORE)
+            v = x[:, valid].astype(np.float64)
+            s += v.sum(1); ss += (v ** 2).sum(1); n += v.shape[1]
+            npos += int(((y == LABEL_FLOOD) & valid).sum()); nneg += int(((y == 0) & valid).sum())
+    mean = s / n; std = np.sqrt(np.maximum(ss / n - mean ** 2, 1e-12))
+    out = dict(mean=mean.tolist(), std=np.maximum(std, 1e-6).tolist(), n_valid_px=int(n),
+               n_patches=int(len(idx)), n_pos=npos, n_neg=nneg, source="train originals of fold, valid px only")
+    json.dump(out, open(p, 'w'), indent=1)
+    return out
+
+
+# %% Cell 4: Dataset
+class FloodDS(Dataset):
+    def __init__(self, h5_path, indices, mean, std, augment=False):
+        self.h5p, self.idx, self.augment, self._h5 = str(h5_path), np.asarray(indices, np.int64), augment, None
+        self.mean = np.asarray(mean, np.float32)[:, None, None]; self.std = np.asarray(std, np.float32)[:, None, None]
+    def __len__(self): return len(self.idx)
+    def __getitem__(self, i):
+        if self._h5 is None: self._h5 = h5py.File(self.h5p, 'r')
+        x = self._h5['X'][int(self.idx[i])].astype(np.float32)
+        y = np.squeeze(self._h5['Y'][int(self.idx[i])])
+        bad = invalid_input_pixels(x)
+        valid = (~bad) & (y != LABEL_IGNORE)
+        target = ((y == LABEL_FLOOD) & valid).astype(np.float32)
+        x = (x - self.mean) / self.std
+        x[:, bad] = 0.0
+        valid = valid.astype(np.float32)
+        if self.augment:                                   # Apply the same random rotation and flip to all inputs
+            k = random.randint(0, 3); fl = random.random() < 0.5
+            x, target, valid = [np.rot90(a, k, axes=(-2, -1)) for a in (x, target, valid)]
+            if fl: x, target, valid = [np.flip(a, -1) for a in (x, target, valid)]
+        c = np.ascontiguousarray
+        return torch.from_numpy(c(x)), torch.from_numpy(c(target)), torch.from_numpy(c(valid))
+
+
+# %% Cell 5: Model
+class DoubleConv(nn.Module):
+    def __init__(self, i, o):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(i, o, 3, padding=1, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True),
+            nn.Conv2d(o, o, 3, padding=1, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True))
+    def forward(self, x): return self.net(x)
+
+class UNet(nn.Module):
+    def __init__(self, in_channels=13, out_channels=1, base_filters=64, depth=4):
+        super().__init__()
+        chs = [base_filters * (2 ** i) for i in range(depth)]
+        self.enc = nn.ModuleList(); prev = in_channels
+        for c in chs: self.enc.append(DoubleConv(prev, c)); prev = c
+        self.pool = nn.MaxPool2d(2)
+        self.bottleneck = DoubleConv(chs[-1], chs[-1] * 2)
+        self.up, self.dec = nn.ModuleList(), nn.ModuleList(); prev = chs[-1] * 2
+        for c in reversed(chs):
+            self.up.append(nn.ConvTranspose2d(prev, c, 2, stride=2))
+            self.dec.append(DoubleConv(c * 2, c)); prev = c
+        self.head = nn.Conv2d(chs[0], out_channels, 1)
+    def forward(self, x):
+        skips = []
+        for e in self.enc: x = e(x); skips.append(x); x = self.pool(x)
+        x = self.bottleneck(x)
+        for up, dec, s in zip(self.up, self.dec, reversed(skips)):
+            x = dec(torch.cat([s, up(x)], 1))
+        return self.head(x)
+
+
+# %% Cell 6: Loss and metrics
+def make_loss(pos_weight, dice_mode, eps=1.0):   # eps=1 uses the same smoothing as the other two models
+    bce = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight], device=device), reduction='none')
+    def loss_fn(logits, target, valid):                    # All inputs have shape (B,1,H,W)
+        b = (bce(logits, target) * valid).sum() / valid.sum().clamp_min(1)
+        p = torch.sigmoid(logits) * valid; t = target * valid
+        dims = (1, 2, 3) if dice_mode == "per_patch" else (0, 1, 2, 3)
+        d = 1 - ((2 * (p * t).sum(dims) + eps) / (p.sum(dims) + t.sum(dims) + eps))
+        return 0.5 * b + 0.5 * d.mean()
+    return loss_fn
+
+
+def confusion(logits, target, valid, thr):
+    pred = (torch.sigmoid(logits.float()) >= thr).float() * valid
+    t = target * valid
+    return ((pred * t).sum().item(), (pred * (1 - t)).sum().item(), ((1 - pred) * t).sum().item())
+
+
+def dice_prec_rec(tp, fp, fn, e=1e-8):
+    return 2 * tp / (2 * tp + fp + fn + e), tp / (tp + fp + e), tp / (tp + fn + e)
+
+
+# %% Cell 7: Train one fold
+def train_fold(fold_k, cfg, out_root):
+    set_seed(cfg['seed'])
+    out = out_root / f'fold_{fold_k}'; out.mkdir(parents=True, exist_ok=True)
+    h5 = local_h5(fold_k); df = load_manifest(fold_k)
+    st = fold_stats(fold_k, h5, df)
+    tr_idx = df[df.split == 'train']['output_index'].astype(int).values                       # Includes augmented patches
+    va_idx = df[(df.split == 'validation') & (df.is_augmented == 0)]['output_index'].astype(int).values
+    train_ds = FloodDS(h5, tr_idx, st['mean'], st['std'], augment=cfg['online_aug'])
+    val_ds = FloodDS(h5, va_idx, st['mean'], st['std'])
+    tl = DataLoader(train_ds, batch_size=cfg['batch_size'], shuffle=True, num_workers=0, drop_last=True)
+    vl = DataLoader(val_ds, batch_size=cfg['batch_size'], shuffle=False, num_workers=0)
+
+    pw = float(np.clip(st['n_neg'] / max(st['n_pos'], 1), 1.0, cfg['pos_weight_max'])) if cfg['pos_weight'] == "auto" else float(cfg['pos_weight'])
+    print(f"\n[Fold {fold_k}] train={len(train_ds)} val={len(val_ds)} pos_weight={pw:.2f} "
+          f"lr={cfg['lr']} stats from {st['n_patches']} train patches")
+    model = UNet(13, 1, cfg['base_filters'], cfg['depth']).to(device)
+    loss_fn = make_loss(pw, cfg['dice_mode'])
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg['lr'], weight_decay=cfg['weight_decay'])
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode='max', factor=cfg['sched_factor'], patience=cfg['sched_patience'])
+    scaler = torch.amp.GradScaler('cuda')
+    meta = dict(config={"base_filters": cfg['base_filters'], "depth": cfg['depth']},
+                norm_mean=st['mean'], norm_std=st['std'], pos_weight=pw)
+    json.dump(dict(cfg=cfg, pos_weight=pw, norm_stats_file=str(STATS_DIR / f'fold_{fold_k}.json')),
+              open(out / 'run_config.json', 'w'), indent=1, default=str)
+    json.dump(dict(mean=st['mean'], std=st['std']), open(out / 'norm_stats.json', 'w'))
+
+    best, bad, hist = -1.0, 0, []
+    for ep in range(1, cfg['epochs'] + 1):
+        t0 = time.time(); model.train(); tr_sum, gn = 0.0, []
+        for xb, yb, vb in tl:
+            xb, yb, vb = xb.to(device), yb.unsqueeze(1).to(device), vb.unsqueeze(1).to(device)
+            opt.zero_grad(set_to_none=True)
+            with torch.autocast('cuda'):
+                loss = loss_fn(model(xb), yb, vb)
+            scaler.scale(loss).backward(); scaler.unscale_(opt)
+            g = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg['grad_clip'] if cfg['grad_clip'] else 1e9)
+            gn.append(float(g)); scaler.step(opt); scaler.update()
+            tr_sum += loss.item() * xb.size(0)
+        tr_loss = tr_sum / (len(tl) * cfg['batch_size'])
+
+        model.eval(); va_sum = 0.0; TP = FP = FN = 0.0
+        with torch.no_grad():
+            for xb, yb, vb in vl:
+                xb, yb, vb = xb.to(device), yb.unsqueeze(1).to(device), vb.unsqueeze(1).to(device)
+                with torch.autocast('cuda'):
+                    lg = model(xb); l = loss_fn(lg, yb, vb)
+                va_sum += l.item() * xb.size(0)
+                a, b, c = confusion(lg, yb, vb, cfg['threshold']); TP += a; FP += b; FN += c
+        va_loss = va_sum / len(val_ds)
+        d, p, r = dice_prec_rec(TP, FP, FN)
+        sched.step(d); lr_now = opt.param_groups[0]['lr']
+        hist.append(dict(epoch=ep, train_loss=tr_loss, val_loss=va_loss, val_dice=d, val_precision=p,
+                         val_recall=r, lr=lr_now, grad_norm_mean=np.mean(gn), grad_norm_max=np.max(gn)))
+        pd.DataFrame(hist).to_csv(out / 'history.csv', index=False)           # Save history after each epoch
+        print(f"Ep {ep:03d} | tr={tr_loss:.4f} va={va_loss:.4f} dice={d:.4f} P={p:.3f} R={r:.3f} "
+              f"| lr={lr_now:.1e} gn={np.mean(gn):.2f}/{np.max(gn):.1f} ({time.time()-t0:.0f}s)")
+        torch.save(dict(model_state=model.state_dict(), **meta, epoch=ep), out / 'last_model.pth')
+        if d > best + cfg['min_delta']:
+            best, bad = d, 0
+            torch.save(dict(model_state=model.state_dict(), **meta, epoch=ep, val_dice=d), out / 'best_model.pth')
+            print(f"   ↳ best (dice={best:.4f})")
+        else:
+            bad += 1
+            if bad >= cfg['patience']:
+                print(f"Early stopping at epoch {ep}"); break
+    return best
+
+
+# %% Cell 8: Run experiments
+summary = []
+for exp in EXPERIMENTS:
+    cfg = copy.deepcopy(CFG); cfg.update({k: v for k, v in exp.items() if k != 'name'})
+    root = OUT_ROOT / exp['name']
+    print("=" * 60 + f"\nExperiment: {exp['name']}  →  {root}\n" + "=" * 60)
+    for k in cfg['folds']:
+        if (root / f'fold_{k}' / 'best_model.pth').exists() and not exp.get('overwrite', False):
+            print(f"Fold {k} already trained; skipped (set overwrite=True to run again)"); continue
+        summary.append(dict(experiment=exp['name'], fold=k, best_val_dice=train_fold(k, cfg, root)))
+        torch.cuda.empty_cache()
+if summary:
+    S = pd.DataFrame(summary); print(S.to_string(index=False))
+    print(S.groupby('experiment').best_val_dice.agg(['mean', 'std']))
