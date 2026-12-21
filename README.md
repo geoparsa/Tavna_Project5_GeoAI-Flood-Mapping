@@ -8,12 +8,12 @@ This project focuses on developing and evaluating a multi-source flood mapping f
 
 The framework integrates Sentinel-1 SAR, Sentinel-2 multispectral imagery, Digital Elevation Model (DEM), slope, and permanent water information to generate flood extent maps.
 
-The study investigates the performance of five deep learning configurations and a classical threshold-based approach across flood-affected regions in Iran.
+The study investigates five deep learning configurations and a classical threshold-based approach across flood-affected regions in Iran.
 
 2. Research Objectives
 
 - Develop a multi-source flood mapping framework using satellite and terrain data.
-- Evaluate the performance of different semantic segmentation architectures.
+- Evaluate different semantic segmentation architectures.
 - Investigate the contribution of pre-trained geospatial foundation models to flood mapping.
 - Implement and evaluate Otsu-based thresholding as a classical baseline.
 - Compare pixel-based and patch-based evaluation strategies.
@@ -45,7 +45,7 @@ Reference flood labels are used for model training and evaluation, with separate
 
 5. Implemented Methods
 
-Deep Learning Models
+5.1 Deep Learning Models
 
 Five deep learning configurations are implemented:
 
@@ -55,7 +55,7 @@ Five deep learning configurations are implemented:
 - TerraMind-Frozen: A geospatial foundation model configuration with a frozen pre-trained encoder.
 - TerraMind-Full: A TerraMind configuration with full fine-tuning.
 
-Classical Approach
+5.2 Classical Approach
 
 - Otsu Thresholding: A threshold-based flood detection method using SAR backscatter information, with parameter optimization based on validation data.
 
@@ -119,9 +119,9 @@ The project includes:
 - Five-fold cross-validation statistical summaries.
 - Reference flood maps for the study areas.
 
-Detailed result descriptions and organization are available in the ""results/"" (results/) directory.
+Detailed result descriptions and organization are available in the "results" (results/) directory.
 
-Research figures and comparative visualizations are available in the ""figures/"" (figures/) directory.
+Research figures and comparative visualizations are available in the "figures" (figures/) directory.
 
 10. Data Availability
 
