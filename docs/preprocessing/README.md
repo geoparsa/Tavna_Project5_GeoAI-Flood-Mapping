@@ -235,46 +235,60 @@ These fields support sample tracking, split verification, and reproducibility.
 
 ## 7. HDF5 Dataset Generation
 
-Accepted patches are stored in HDF5 format to facilitate efficient loading during deep learning experiments.
+### 7.1 Dataset Structure
 
-The generated dataset contains two main arrays:
+The extracted patches are stored in HDF5 format to provide efficient storage and access during model training.
+
+The original HDF5 dataset contains the following arrays:
 
 | Dataset | Description | Shape |
 |---|---|---|
-| X | Multi-source input features | (N, 13, 256, 256) |
-| Y | Reference flood labels | (N, 256, 256) |
+| `X` | Input feature patches | `(N, 13, 256, 256)` |
+| `Y` | Corresponding segmentation masks | `(N, 256, 256)` |
+| `coords` | Spatial coordinates of patches | `(N, 4)` |
+| `region` | Study region identifier | `(N,)` |
 
-Where `N` represents the number of accepted patches.
+Where `N` represents the total number of extracted patches.
 
-Additional metadata are stored in the HDF5 file, including:
+### 7.2 Data Types
 
-- Input band names and their order.
-- Source raster information.
-- Study area identifier.
-- Coordinate reference system.
-- Spatial transform.
-- Raster dimensions.
+- `X`: Float32
+- `Y`: UInt8
+- `coords`: Stores the spatial coordinates and dimensions of each patch.
+- `region`: Stores the corresponding study region code.
+
+### 7.3 Label Encoding
+
+The segmentation masks use the following encoding:
+
+| Value | Class |
+|---|---|
+| `0` | Non-Flood |
+| `1` | Flood |
+| `255` | Ignore / Invalid Pixel |
+
+Pixels labeled as 255 are excluded from the valid segmentation target during model training and evaluation.
+
+### 7.4 Metadata
+
+Additional metadata is stored as HDF5 attributes, including:
+
+- Input band names and source information.
+- Coordinate Reference System (CRS).
+- Raster transformation information.
+- Reference raster dimensions.
 - Patch size and stride.
-- NoData and ignore-label values.
+- NoData value.
+- Ignore label value.
 - Input validity requirements.
 
-The extraction process also records the spatial coordinates of each patch, allowing the original geographic location of the samples to be reconstructed.
+### 7.5 Augmented Dataset Storage
 
-## 7. Patch Quality Assessment
+Augmented datasets are stored separately for each fold under the `Augmented_Folds` directory.
 
-After patch extraction, the generated dataset is inspected to evaluate its quality and label distribution.
+Each fold contains both original and augmented samples, together with metadata that identifies the source patch, augmentation status, applied transformation, and dataset split.
 
-The quality assessment includes:
-
-- Number of accepted patches.
-- Distribution of Non-Flood-only, Flood-only, and Mixed patches.
-- Flood and Non-Flood pixel proportions.
-- Number of ignored pixels.
-- Reference-mask validity percentage.
-- Input-data validity percentage.
-- Per-band validity statistics.
-
-These checks help identify potential data-quality issues before model training.
+This organization supports efficient data loading, sample tracking, and reproducible model training.
 
 ## 8. Dataset Organization
 
