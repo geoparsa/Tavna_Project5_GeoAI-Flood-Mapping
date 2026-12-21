@@ -164,14 +164,13 @@ Training patches are categorized into four flood groups:
 
 The group assignments are obtained from the patch-level analysis file.
 
-The median number of patches across non-empty flood groups is used as the reference count.
+The median number of patches across non-empty flood groups is used as the reference count. 
 
-For underrepresented groups, the target number of samples is calculated using:
+For underrepresented flood groups, the target sample count is calculated using the geometric mean of the group's original sample count and the median sample count across non-empty flood groups.
 
-\[
-N_{\text{target}} =
-\left\lceil \sqrt{N_{\text{group}}\times N_{\text{median}}}\right\rceil
-\]
+The target count is then rounded up to the nearest integer and limited to a maximum increase of 50% relative to the original group size.
+
+This strategy provides a larger relative increase for smaller groups while preventing excessive oversampling.
 
 The resulting target is limited to a maximum increase of 50% relative to the original group size.
 
