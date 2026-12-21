@@ -1,149 +1,132 @@
-# Project Overview
+# Data Description
 
-## Project Title
-**GeoAI-Based Flood Mapping Using Multi-Source Remote Sensing Data and Deep Learning**
+## 1. Dataset Overview
 
-## 1. Introduction
+This project utilizes a multi-source geospatial dataset for flood extent mapping across two study areas in Iran: Golestan and Khuzestan.
 
-Floods are among the most significant natural hazards, causing considerable damage to human settlements, infrastructure, agricultural lands, and natural ecosystems. Accurate and timely flood extent mapping is essential for disaster management, damage assessment, and informed decision-making.
+The dataset integrates Synthetic Aperture Radar (SAR) imagery, optical satellite imagery, and topographic information to provide complementary observations of surface conditions and terrain characteristics.
 
-Remote sensing technologies provide valuable information for flood monitoring over large geographic areas. Synthetic Aperture Radar (SAR) imagery, in particular, enables flood observation under cloudy conditions and during both day and night. Optical satellite imagery and topographic information can further improve the characterization of flooded areas.
+The combined dataset is designed to support binary semantic segmentation of flooded and non-flooded areas using deep learning models.
 
-This project investigates the application of Geospatial Artificial Intelligence (GeoAI) and deep learning techniques for flood extent mapping using multi-source remote sensing data.
+## 2. Data Sources
 
-## 2. Project Objectives
+Five main data components are used in this project.
 
-The main objectives of this project are:
+### 2.1 Sentinel-1 SAR Imagery
 
-- To develop deep learning-based approaches for flood extent segmentation.
-- To investigate the contribution of multi-source remote sensing and topographic data to flood mapping.
-- To compare different deep learning architectures under a consistent experimental framework.
-- To establish a traditional image-processing baseline using the Otsu thresholding method for comparison with deep learning approaches.
+Sentinel-1 Ground Range Detected (GRD) imagery is used to capture surface backscatter information before and after flood events.
 
-## 3. Study Areas
+Two polarization channels are included:
 
-The project focuses on two flood-affected regions in Iran:
+- **VV:** Vertical transmit, vertical receive.
+- **VH:** Vertical transmit, horizontal receive.
 
-- **Golestan Province:** Aq Qala-Goomishan-Bandar torkaman flood-affected areas.
-- **Khuzestan Province:**  areas in the southern Dezful–northern Ahvaz region.
+Pre-flood and post-flood observations are integrated to capture changes in radar backscatter associated with flooding.
 
-These regions provide different geographic and environmental conditions for evaluating flood mapping methods.
+### 2.2 Sentinel-2 Optical Imagery
 
-## 4. Data Sources
+Sentinel-2 surface reflectance imagery provides complementary spectral information about land surface characteristics.
 
-The proposed framework integrates multiple geospatial datasets:
+Six spectral bands are included:
 
-- **Sentinel-1 SAR:** VV and VH polarization channels from pre-flood and post-flood observations.
-- **Sentinel-2 Optical Imagery:** Blue, Green, Red, Near-Infrared, and two Short-Wave Infrared bands.
-- **Digital Elevation Model (DEM):** Elevation information derived from Copernicus DEM GLO-30.
-- **Slope:** Terrain slope derived from the DEM.
-- **Permanent Water:** Historical water information derived from the JRC Global Surface Water dataset.
+| Band | Description | Spatial Resolution |
+|---|---|---|
+| B2 | Blue | 10 m |
+| B3 | Green | 10 m |
+| B4 | Red | 10 m |
+| B8 | Near-Infrared (NIR) | 10 m |
+| B11 | Short-Wave Infrared (SWIR 1) | 20 m native |
+| B12 | Short-Wave Infrared (SWIR 2) | 20 m native |
 
-The input data are prepared on a common 10 m output grid.
+The optical data complement SAR observations by providing spectral information useful for distinguishing water and other land-cover features.
 
-## 5. Deep Learning Models
+### 2.3 Digital Elevation Model (DEM)
 
-Five deep learning configurations are investigated:
+Elevation information is obtained from Copernicus DEM GLO-30.
 
-1. U-Net
-2. SegFormer
-3. DeepLabV3+
-4. TerraMind Full
-5. TerraMind Frozen
+The DEM provides topographic information that can help characterize terrain conditions and the spatial distribution of floodwater.
 
-These architectures are evaluated for binary semantic segmentation of flooded and non-flooded areas.
+- **Data Source:** Copernicus DEM GLO-30
+- **Native Spatial Resolution:** Approximately 30 m
+- **Output Grid Spacing:** 10 m
 
-## 6. Experimental Framework
+### 2.4 Slope
 
-The flood mapping task is formulated as a binary semantic segmentation problem:
+Slope is derived from the Digital Elevation Model and represents the steepness of the terrain.
 
-- **Flood:** 1
-- **Non-Flood:** 0
- ## NoData Handling and Invalid Pixel Masking
+It provides additional topographic information that may help characterize areas susceptible to water accumulation and flood propagation.
 
-A consistent invalid-pixel handling strategy is applied to the 13-channel input data to identify pixels containing missing, non-finite, or physically invalid values.
+### 2.5 Permanent Water
 
-### 1. Input NoData Threshold
+Historical surface water information is obtained from the JRC Global Surface Water dataset.
 
-The following threshold is defined:
+Permanent water information is incorporated as an additional input feature to help distinguish historically water-covered areas from newly inundated regions.
 
-- **NoData Threshold:** `-9000.0`
-- **Source NoData Value:** `-9999`
+## 3. Input Data Structure
 
-Any input value smaller than `-9000`, as well as NaN and infinite values, is considered invalid.
+All five data components are integrated into a 13-channel input tensor.
 
-The threshold-based approach allows the identification of NoData values without relying exclusively on an exact numerical match.
+The channel configuration is as follows:
 
-### 2. Sentinel-2 Validity Checks
+| Channel | Input Feature |
+|---:|---|
+| 1 | Sentinel-1 After VV |
+| 2 | Sentinel-1 After VH |
+| 3 | Sentinel-1 Before VV |
+| 4 | Sentinel-1 Before VH |
+| 5 | Digital Elevation Model (DEM) |
+| 6 | Slope |
+| 7 | Permanent Water |
+| 8 | Sentinel-2 B2 |
+| 9 | Sentinel-2 B3 |
+| 10 | Sentinel-2 B4 |
+| 11 | Sentinel-2 B8 |
+| 12 | Sentinel-2 B11 |
+| 13 | Sentinel-2 B12 |
 
-Additional validity conditions are applied to the six Sentinel-2 bands (B2, B3, B4, B8, B11, and B12):
+The same 13-channel input configuration is used across the selected deep learning architectures to ensure consistency in model comparison.
 
-- Pixels where all six Sentinel-2 bands are simultaneously equal to zero are considered invalid.
-- Pixels with non-positive B8 values are excluded.
-- Pixels containing any Sentinel-2 reflectance value below `-0.05` are considered invalid.
+## 4. Spatial Characteristics
 
-These conditions are used to identify missing or potentially corrupted optical observations.
+The input datasets are prepared on a common spatial grid for integration and model development.
 
-### 3. Unified Invalid Pixel Mask
-
-The function `invalid_input_pixels()` combines the above conditions into a single spatial mask.
-
-A pixel is marked as invalid if at least one of the following conditions is satisfied:
-
-1. At least one of the 13 input channels contains a non-finite value or a value below the NoData threshold.
-2. All six Sentinel-2 bands are equal to zero.
-3. The Sentinel-2 B8 band contains a value less than or equal to zero.
-4. At least one Sentinel-2 band contains a value below `-0.05`.
-
-The resulting mask is used to identify pixels that should be excluded from valid model supervision and evaluation.
-
-### 4. Label Encoding and Ignore Value
-
-The segmentation labels use the following encoding:
-
-| Label Value | Meaning |
+| Parameter | Value |
 |---|---|
-| `0` | Non-Flood |
-| `1` | Flood |
-| `255` | Ignore / Invalid Label |
+| Number of Input Channels | 13 |
+| Output Grid Spacing | 10 m |
+| Patch Dimensions | 256 × 256 pixels |
+| Patch Ground Coverage | 2.56 × 2.56 km |
+| Golestan CRS | EPSG:32640 |
+| Khuzestan CRS | EPSG:32639 |
 
-The value `255` is reserved for invalid or ignored target pixels. These pixels are excluded from loss and evaluation calculations rather than being treated as a separate land-cover or flood class.
+**Note:** A 10 m output grid spacing does not necessarily indicate that all source datasets have a native spatial resolution of 10 m. In particular, Copernicus DEM GLO-30 and Sentinel-2 SWIR bands have coarser native resolutions.
 
-### 5. Patch Configuration
+## 5. Target Labels
 
-The input data are organized into patches with the following spatial dimensions:
+The flood mapping task is formulated as a binary semantic segmentation problem.
 
-- **Input Channels:** 13
-- **Patch Size:** 256 × 256 pixels
-- **Ignore Label:** 255
+The target masks contain the following classes:
 
-This consistent handling strategy is intended to maintain valid input observations and reliable evaluation across the study areas. 
+| Label | Class |
+|---:|---|
+| 0 | Non-Flood |
+| 1 | Flood |
+| 255 | Ignore / Invalid |
 
-A spatial 5-fold cross-validation strategy is used to evaluate model performance while accounting for spatial separation between data subsets.
+The value `255` is reserved for pixels excluded from model supervision and evaluation. It does not represent an additional land-cover class.
 
-All deep learning models are evaluated using a consistent dataset organization and evaluation framework.
+## 6. Data Organization
 
-## 7. Baseline Method
+The project datasets are organized according to their source and processing stage within the repository.
 
-In addition to deep learning approaches, the Otsu thresholding method is implemented as a traditional image-processing baseline.
+The main data categories include:
 
-This baseline provides a reference for assessing the improvements achieved by the deep learning models.
+- Sentinel-1 SAR imagery
+- Sentinel-2 optical imagery
+- Digital Elevation Model
+- Slope
+- Permanent Water
+- Study area boundaries
+- Processed baseline results
 
-## 8. Evaluation
-
-Model performance is assessed using standard binary segmentation metrics, including:
-
-- Intersection over Union (IoU)
-- Dice Coefficient
-- F1-Score
-- Overall Accuracy (OA)
-- Precision
-- Recall
-
-The evaluation framework supports comparison of the selected architectures and the traditional baseline.
-
-## 9. Project Repository
-
-This repository contains the project documentation, data organization, preprocessing procedures, model implementations, training configurations, and evaluation results.
-
-Large geospatial datasets and model checkpoints may be maintained separately due to their storage requirements.
+Large raster datasets are maintained separately from the GitHub repository due to their storage requirements. The repository provides the corresponding documentation and data organization structure.
