@@ -98,7 +98,7 @@ The five-fold results are summarized using mean and standard deviation.
 
 ```text
 Tavna_Project5_GeoAI-Flood-Mapping/
-├── config
+├── configs/
 ├── docs/          # Project documentation
 ├── data/
 │   ├── raw/       # Original datasets
