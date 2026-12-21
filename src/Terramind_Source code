@@ -1,0 +1,423 @@
+# =====================================================================
+# TerraMind (S2L2A + S1GRD + DEM) + Late Fusion + UperNet — 5 Fold
+# - Encoder: Pretrained TerraMind (TerraTorch) with native modalities:
+#       S2L2A (6 bands: B2, B3, B4, B8, B11, B12), S1GRD (post VV/VH), and DEM
+# - Late Fusion: S1_pre_VV/VH, slope, and permanent_water are processed by a
+#       lightweight convolutional branch and added to the decoder output
+#       at full resolution (before the final head).
+# - Decoder: Learnable pyramid + UperNet (PPM + FPN)
+# - Invalid pixel mask, fold-specific normalization stats, pos_weight,
+#   Dataset, and Loss: same as the U-Net code
+# - Two modes: finetune="frozen" (decoder only) and finetune="full"
+#       (separate learning rate for the encoder)
+# - Each experiment saves its outputs to:
+#       OUT_ROOT / <name> / fold_k /
+#       {best_model.pth, history.csv, run_config.json, norm_stats.json}
+# =====================================================================
+# %% Cell 1: Drive and installation
+from google.colab import drive
+drive.mount('/content/drive')
+get_ipython().system('pip install -q terratorch')    # If Colab asks for a restart, restart the runtime and continue from Cell 2
+
+# %% Cell 2: Settings
+import os, json, random, time, shutil, copy, sys
+from pathlib import Path
+import numpy as np, pandas as pd, h5py
+import torch, torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+
+BASE    = Path('/content/drive/MyDrive/Train_Test_validation_fixed')
+AUG_DIR = BASE / 'Augmented_Folds'
+OUT_ROOT = Path('/content/drive/MyDrive/Model/Transfer_Learning/secend_train_full')   # Each experiment is saved in its own subfolder
+STATS_DIR = Path('/content/drive/MyDrive/Model/norm_stats_per_fold')     # Shared with U-Net/SegFormer/DeepLab
+
+# Run the Self-test first (takes a few seconds). Set this to False after it passes.
+RUN_SELFTEST_ONLY = False
+
+CFG = dict(
+    backbone="terramind_v1_small",   # tiny | small | base | large
+    enc_size=256,                    # Must be divisible by 16. The 256 input is resized to this size (try 256 after the Self-test)
+    dec_ch=256,
+    aux_feat=32,
+    finetune="full",               # "frozen" = decoder only | "full" = entire model
+    lr_dec=1e-4,                     # Decoder + Fusion branch
+    lr_enc=1e-5,                     # Encoder (only in full mode)
+    warmup_steps=200,                # Warm up the learning rate at the start of training
+    weight_decay=1e-4,
+    epochs=100,
+    patience=15,                     # Early stopping based on validation pixel Dice
+    min_delta=1e-4,
+    batch_size=8,                    # If you run out of memory, use 4
+    grad_clip=1.0,
+    sched_factor=0.5,
+    sched_patience=5,
+    pos_weight="auto",
+    pos_weight_max=30.0,
+    dice_mode="batch",
+    online_aug=False,
+    threshold=0.5,
+    seed=42,
+    folds=[1, 2, 3, 4, 5],                       # Run Fold 1 first, then [1, 2, 3, 4, 5]
+)
+
+EXPERIMENTS = [
+    #dict(name="tm_small_frozen", finetune="frozen"),
+    dict(name="tm_small_full", finetune="full"),
+    # dict(name="tm_base_frozen", backbone="terramind_v1_base", finetune="frozen"),
+]
+
+NODATA_TH, LABEL_IGNORE, LABEL_FLOOD = -9000.0, 255, 1
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print("Device:", device)
+assert device.type == 'cuda', "Runtime را روی GPU بگذارید"
+
+
+def set_seed(s):
+    random.seed(s); np.random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)
+
+
+# %% Cell 3: Shared mask, normalization stats, and pos_weight
+def invalid_input_pixels(x):          # x: raw input with shape (13,H,W), before normalization
+    nodata = (~np.isfinite(x) | (x < NODATA_TH)).any(axis=0)
+    s2 = x[7:13]
+    return (nodata
+            | (s2 == 0).all(axis=0)        # Missing Sentinel-2 data (Dezful)
+            | (x[10] <= 0)                 # Invalid B8 values (Golestan)
+            | (s2 < -0.05).any(axis=0))    # Negative reflectance
+
+
+def local_h5(fold_k):
+    src = AUG_DIR / f'fold_{fold_k}_augmented.h5'
+    dst = Path('/content') / src.name
+    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+        print(f"کپی {src.name} ..."); shutil.copy(str(src), str(dst))
+    return dst
+
+
+def load_manifest(fold_k):
+    df = pd.read_csv(AUG_DIR / f'fold_{fold_k}_augmented_manifest.csv')
+    df['split'] = df['split'].astype(str).str.strip().str.lower()
+    return df
+
+
+def fold_stats(fold_k, h5_path, df):
+    """Calculate band means/stds and pos_weight using only the original training patches
+       from this fold and only valid pixels (shared mask). The result is cached."""
+    STATS_DIR.mkdir(parents=True, exist_ok=True)
+    p = STATS_DIR / f'fold_{fold_k}.json'
+    if p.exists():
+        return json.load(open(p))
+    idx = df[(df.split == 'train') & (df.is_augmented == 0)]['output_index'].astype(int).values
+    s = np.zeros(13, np.float64); ss = np.zeros(13, np.float64); n = 0; npos = nneg = 0
+    with h5py.File(h5_path, 'r') as f:
+        for i in idx:
+            x = f['X'][int(i)].astype(np.float32); y = np.squeeze(f['Y'][int(i)])
+            valid = ~invalid_input_pixels(x) & (y != LABEL_IGNORE)
+            v = x[:, valid].astype(np.float64)
+            s += v.sum(1); ss += (v ** 2).sum(1); n += v.shape[1]
+            npos += int(((y == LABEL_FLOOD) & valid).sum()); nneg += int(((y == 0) & valid).sum())
+    mean = s / n; std = np.sqrt(np.maximum(ss / n - mean ** 2, 1e-12))
+    out = dict(mean=mean.tolist(), std=np.maximum(std, 1e-6).tolist(), n_valid_px=int(n),
+               n_patches=int(len(idx)), n_pos=npos, n_neg=nneg, source="train originals of fold, valid px only")
+    json.dump(out, open(p, 'w'), indent=1)
+    return out
+
+
+# %% Cell 4: Dataset
+class FloodDS(Dataset):
+    def __init__(self, h5_path, indices, mean, std, augment=False):
+        self.h5p, self.idx, self.augment, self._h5 = str(h5_path), np.asarray(indices, np.int64), augment, None
+        self.mean = np.asarray(mean, np.float32)[:, None, None]; self.std = np.asarray(std, np.float32)[:, None, None]
+    def __len__(self): return len(self.idx)
+    def __getitem__(self, i):
+        if self._h5 is None: self._h5 = h5py.File(self.h5p, 'r')
+        x = self._h5['X'][int(self.idx[i])].astype(np.float32)
+        y = np.squeeze(self._h5['Y'][int(self.idx[i])])
+        bad = invalid_input_pixels(x)
+        valid = (~bad) & (y != LABEL_IGNORE)
+        target = ((y == LABEL_FLOOD) & valid).astype(np.float32)
+        x = (x - self.mean) / self.std
+        x[:, bad] = 0.0
+        valid = valid.astype(np.float32)
+        if self.augment:                                   # Apply the same random D4 transform to x, target, and valid
+            k = random.randint(0, 3); fl = random.random() < 0.5
+            x, target, valid = [np.rot90(a, k, axes=(-2, -1)) for a in (x, target, valid)]
+            if fl: x, target, valid = [np.flip(a, -1) for a in (x, target, valid)]
+        c = np.ascontiguousarray
+        return torch.from_numpy(c(x)), torch.from_numpy(c(target)), torch.from_numpy(c(valid))
+
+
+# %% Cell 5: TerraMind model + Late Fusion + UperNet
+# ===== TERRAMIND MODEL (BEGIN) =====
+import torch.nn.functional as F
+
+# Channel order in the H5 file:
+# 0 S1_post_VV | 1 S1_post_VH | 2 S1_pre_VV | 3 S1_pre_VH | 4 DEM | 5 slope | 6 permanent_water_2019
+# 7 S2_B2 | 8 S2_B3 | 9 S2_B4 | 10 S2_B8 | 11 S2_B11 | 12 S2_B12
+S2_BANDS_TM = ["BLUE", "GREEN", "RED", "NIR_BROAD", "SWIR_1", "SWIR_2"]   # B2, B3, B4, B8 (broad), B11, B12
+IDX_S1, IDX_DEM = [0, 1], [4]
+IDX_S2 = [7, 8, 9, 10, 11, 12]
+IDX_AUX = [2, 3, 5, 6]            # S1_pre_VV/VH, slope, permanent_water -> Late Fusion
+
+
+def build_backbone(name, pretrained):
+    try:
+        from terratorch import BACKBONE_REGISTRY
+    except ImportError:
+        from terratorch.registry import BACKBONE_REGISTRY
+    kw = dict(pretrained=pretrained, modalities=["S2L2A", "S1GRD", "DEM"], bands={"S2L2A": S2_BANDS_TM})
+    try:
+        return BACKBONE_REGISTRY.build(name, merge_method="mean", **kw)
+    except TypeError:
+        print("هشدار: merge_method پذیرفته نشد؛ با مقدار پیش‌فرض ساخته می‌شود")
+        return BACKBONE_REGISTRY.build(name, **kw)
+
+
+def tokens_to_map(t, g):
+    if t.dim() == 4:
+        return t
+    if t.shape[1] == g * g + 1:           # Remove the CLS token if present
+        t = t[:, 1:]
+    B, N, D = t.shape
+    return t.transpose(1, 2).reshape(B, D, g, g)
+
+
+def cbr(i, o, k=3):
+    return nn.Sequential(nn.Conv2d(i, o, k, padding=k // 2, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True))
+
+
+class Pyramid(nn.Module):
+    """ViT tokens have the same resolution. Learnable layers convert them into a four-level pyramid (4x, 2x, 1x, 0.5x)."""
+    def __init__(self, D, C):
+        super().__init__()
+        self.p0 = nn.Sequential(nn.ConvTranspose2d(D, C, 2, 2), nn.BatchNorm2d(C), nn.GELU(), nn.ConvTranspose2d(C, C, 2, 2))
+        self.p1 = nn.ConvTranspose2d(D, C, 2, 2)
+        self.p2 = nn.Conv2d(D, C, 1)
+        self.p3 = nn.Sequential(nn.Conv2d(D, C, 1), nn.MaxPool2d(2))
+    def forward(self, fs):
+        return [self.p0(fs[0]), self.p1(fs[1]), self.p2(fs[2]), self.p3(fs[3])]
+
+
+class UperHead(nn.Module):
+    """UperNet: PPM on the deepest level + top-down FPN + fusion of all levels at the highest resolution."""
+    def __init__(self, C, scales=(1, 2, 3, 6)):
+        super().__init__()
+        self.ppm = nn.ModuleList([nn.Sequential(nn.AdaptiveAvgPool2d(s), cbr(C, C, 1)) for s in scales])
+        self.bott = cbr(C * (1 + len(scales)), C)
+        self.lat = nn.ModuleList([cbr(C, C, 1) for _ in range(3)])
+        self.fpn = nn.ModuleList([cbr(C, C) for _ in range(3)])
+        self.fuse = cbr(4 * C, C)
+    def forward(self, fs):
+        up = lambda a, ref: F.interpolate(a, size=ref.shape[-2:], mode="bilinear", align_corners=False)
+        top = fs[-1]
+        lat = [l(f) for l, f in zip(self.lat, fs[:-1])]
+        lat.append(self.bott(torch.cat([top] + [up(m(top), top) for m in self.ppm], 1)))
+        for i in range(3, 0, -1):
+            lat[i - 1] = lat[i - 1] + up(lat[i], lat[i - 1])
+        outs = [self.fpn[i](lat[i]) for i in range(3)] + [lat[3]]
+        outs = [outs[0]] + [up(o, outs[0]) for o in outs[1:]]
+        return self.fuse(torch.cat(outs, 1))
+
+
+class TerraMindSeg(nn.Module):
+    def __init__(self, backbone_name, enc_size=224, pretrained=True, dec_ch=256, aux_feat=32):
+        super().__init__()
+        assert enc_size % 16 == 0, "enc_size باید مضرب ۱۶ باشد"
+        self.enc_size = enc_size
+        self.train_encoder = True
+        self.backbone = build_backbone(backbone_name, pretrained)
+        # Run a test forward pass on CPU to check the number of layers, token dimensions, and token grid size
+        was = self.backbone.training
+        self.backbone.eval()
+        with torch.no_grad():
+            feats = self._encode(torch.zeros(1, 13, enc_size, enc_size))
+        self.backbone.train(was)
+        L = len(feats)
+        self.n_layers = L
+        self.sel = [L // 4 - 1, L // 2 - 1, 3 * L // 4 - 1, L - 1]       # [2,5,8,11] for base/small/tiny
+        self.dim, N = feats[0].shape[-1], feats[0].shape[1]
+        g = int(round(N ** 0.5))
+        if g * g != N:
+            g = int(round((N - 1) ** 0.5))
+            assert g * g == N - 1, f"تعداد توکن‌ها ({N}) مربع کامل نیست؛ merge_method را بررسی کنید"
+        self.g = g
+        self.neck = Pyramid(self.dim, dec_ch)
+        self.uper = UperHead(dec_ch)
+        self.aux = nn.Sequential(cbr(len(IDX_AUX), aux_feat), cbr(aux_feat, aux_feat))
+        self.head = nn.Sequential(cbr(dec_ch + aux_feat, 64), nn.Conv2d(64, 1, 1))
+
+    def set_encoder_trainable(self, flag):
+        self.train_encoder = bool(flag)
+        for p in self.backbone.parameters():
+            p.requires_grad = bool(flag)
+
+    def _encode(self, x):
+        if x.shape[-1] != self.enc_size or x.shape[-2] != self.enc_size:
+            x = F.interpolate(x, size=(self.enc_size, self.enc_size), mode="bilinear", align_corners=False)
+        inp = {"S2L2A": x[:, IDX_S2], "S1GRD": x[:, IDX_S1], "DEM": x[:, IDX_DEM]}
+        with torch.set_grad_enabled(self.train_encoder and torch.is_grad_enabled()):
+            out = self.backbone(inp)
+        if torch.is_tensor(out):
+            raise RuntimeError("خروجی انکودر یک Tensor است؛ انتظار لیست خروجی لایه‌ها را داشتیم. نسخه‌ی TerraTorch را بررسی کنید.")
+        return list(out)
+
+    def forward(self, x):                                    # x: normalized input with shape (B,13,H,W)
+        H, W = x.shape[-2:]
+        feats = self._encode(x)
+        maps = [tokens_to_map(feats[i], self.g) for i in self.sel]
+        d = self.uper(self.neck(maps))
+        d = F.interpolate(d, size=(H, W), mode="bilinear", align_corners=False)
+        a = self.aux(x[:, IDX_AUX])                          # Late Fusion at full resolution
+        return self.head(torch.cat([d, a], 1))
+# ===== TERRAMIND MODEL (END) =====
+
+
+# %% Cell 6: Loss and metrics
+def make_loss(pos_weight, dice_mode, eps=1.0):   # eps=1 uses the same smoothing value as the other two models
+    bce = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight], device=device), reduction='none')
+    def loss_fn(logits, target, valid):                    # All tensors have shape (B,1,H,W)
+        b = (bce(logits, target) * valid).sum() / valid.sum().clamp_min(1)
+        p = torch.sigmoid(logits) * valid; t = target * valid
+        dims = (1, 2, 3) if dice_mode == "per_patch" else (0, 1, 2, 3)
+        d = 1 - ((2 * (p * t).sum(dims) + eps) / (p.sum(dims) + t.sum(dims) + eps))
+        return 0.5 * b + 0.5 * d.mean()
+    return loss_fn
+
+
+def confusion(logits, target, valid, thr):
+    pred = (torch.sigmoid(logits.float()) >= thr).float() * valid
+    t = target * valid
+    return ((pred * t).sum().item(), (pred * (1 - t)).sum().item(), ((1 - pred) * t).sum().item())
+
+
+def dice_prec_rec(tp, fp, fn, e=1e-8):
+    return 2 * tp / (2 * tp + fp + fn + e), tp / (tp + fp + e), tp / (tp + fn + e)
+
+
+
+
+# %% Cell 7: Self-test (runs before training)
+def selftest(cfg):
+    print("SELFTEST: ساخت مدل و دانلود وزن‌های پیش‌آموزش ...")
+    m = TerraMindSeg(cfg['backbone'], cfg['enc_size'], pretrained=True, dec_ch=cfg['dec_ch'], aux_feat=cfg['aux_feat']).to(device)
+    n_all = sum(p.numel() for p in m.parameters()); n_enc = sum(p.numel() for p in m.backbone.parameters())
+    print(f"پارامترها: کل={n_all/1e6:.1f}M | انکودر={n_enc/1e6:.1f}M | دیکودر+Fusion={(n_all-n_enc)/1e6:.1f}M")
+    print(f"شبکه‌ی توکن={m.g}x{m.g} | بعد توکن={m.dim} | لایه‌های استفاده‌شده={m.sel} از {m.n_layers}")
+    full = cfg['finetune'] == 'full'
+    m.set_encoder_trainable(full); m.train()
+    if not full: m.backbone.eval()
+    x = torch.randn(cfg['batch_size'], 13, 256, 256, device=device)
+    torch.cuda.reset_peak_memory_stats()
+    with torch.autocast('cuda'):
+        lg = m(x)
+    assert lg.shape == (cfg['batch_size'], 1, 256, 256), lg.shape
+    t = (torch.rand_like(lg) > 0.9).float(); v = torch.ones_like(t)
+    loss = make_loss(10.0, cfg['dice_mode'])(lg, t, v); loss.backward()
+    print(f"loss={loss.item():.4f} | شکل خروجی={tuple(lg.shape)} | حداکثر حافظه GPU={torch.cuda.max_memory_allocated()/2**30:.1f} GB")
+    print("SELFTEST OK")
+
+
+# %% Cell 8: Train one fold
+def train_fold(fold_k, cfg, out_root):
+    set_seed(cfg['seed'])
+    out = out_root / f'fold_{fold_k}'; out.mkdir(parents=True, exist_ok=True)
+    h5 = local_h5(fold_k); df = load_manifest(fold_k)
+    st = fold_stats(fold_k, h5, df)
+    tr_idx = df[df.split == 'train']['output_index'].astype(int).values                       # Includes augmented patches
+    va_idx = df[(df.split == 'validation') & (df.is_augmented == 0)]['output_index'].astype(int).values
+    train_ds = FloodDS(h5, tr_idx, st['mean'], st['std'], augment=cfg['online_aug'])
+    val_ds = FloodDS(h5, va_idx, st['mean'], st['std'])
+    tl = DataLoader(train_ds, batch_size=cfg['batch_size'], shuffle=True, num_workers=0, drop_last=True)
+    vl = DataLoader(val_ds, batch_size=cfg['batch_size'], shuffle=False, num_workers=0)
+
+    pw = float(np.clip(st['n_neg'] / max(st['n_pos'], 1), 1.0, cfg['pos_weight_max'])) if cfg['pos_weight'] == "auto" else float(cfg['pos_weight'])
+    print(f"\n[Fold {fold_k}] train={len(train_ds)} val={len(val_ds)} pos_weight={pw:.2f} "
+          f"backbone={cfg['backbone']} mode={cfg['finetune']} stats from {st['n_patches']} train patches")
+    model = TerraMindSeg(cfg['backbone'], cfg['enc_size'], pretrained=True, dec_ch=cfg['dec_ch'], aux_feat=cfg['aux_feat']).to(device)
+    full = cfg['finetune'] == 'full'
+    model.set_encoder_trainable(full)
+    enc = list(model.backbone.parameters())
+    dec = [p for n, p in model.named_parameters() if not n.startswith('backbone.')]
+    groups = [dict(params=dec, lr=cfg['lr_dec'])] + ([dict(params=enc, lr=cfg['lr_enc'])] if full else [])
+    base_lrs = [g['lr'] for g in groups]
+    train_params = [p for g in groups for p in g['params']]
+    print(f"   پارامتر قابل‌آموزش: {sum(p.numel() for p in train_params)/1e6:.1f}M از {sum(p.numel() for p in model.parameters())/1e6:.1f}M")
+
+    loss_fn = make_loss(pw, cfg['dice_mode'])
+    opt = torch.optim.AdamW(groups, weight_decay=cfg['weight_decay'])
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode='max', factor=cfg['sched_factor'], patience=cfg['sched_patience'])
+    scaler = torch.amp.GradScaler('cuda')
+    meta = dict(config=dict(backbone=cfg['backbone'], enc_size=cfg['enc_size'], dec_ch=cfg['dec_ch'], aux_feat=cfg['aux_feat']),
+                norm_mean=st['mean'], norm_std=st['std'], pos_weight=pw, finetune=cfg['finetune'])
+    json.dump(dict(cfg=cfg, pos_weight=pw, norm_stats_file=str(STATS_DIR / f'fold_{fold_k}.json')),
+              open(out / 'run_config.json', 'w'), indent=1, default=str)
+    json.dump(dict(mean=st['mean'], std=st['std']), open(out / 'norm_stats.json', 'w'))
+
+    best, bad, hist, step = -1.0, 0, [], 0
+    for ep in range(1, cfg['epochs'] + 1):
+        t0 = time.time(); model.train(); tr_sum, gn = 0.0, []
+        if not full:
+            model.backbone.eval()                      # Keep the frozen encoder in eval mode
+        for xb, yb, vb in tl:
+            if step < cfg['warmup_steps']:             # Learning rate warmup
+                f = (step + 1) / cfg['warmup_steps']
+                for g, b in zip(opt.param_groups, base_lrs): g['lr'] = b * f
+            step += 1
+            xb, yb, vb = xb.to(device), yb.unsqueeze(1).to(device), vb.unsqueeze(1).to(device)
+            opt.zero_grad(set_to_none=True)
+            with torch.autocast('cuda'):
+                loss = loss_fn(model(xb), yb, vb)
+            scaler.scale(loss).backward(); scaler.unscale_(opt)
+            g = torch.nn.utils.clip_grad_norm_(train_params, cfg['grad_clip'] if cfg['grad_clip'] else 1e9)
+            gn.append(float(g)); scaler.step(opt); scaler.update()
+            tr_sum += loss.item() * xb.size(0)
+        tr_loss = tr_sum / (len(tl) * cfg['batch_size'])
+
+        model.eval(); va_sum = 0.0; TP = FP = FN = 0.0
+        with torch.no_grad():
+            for xb, yb, vb in vl:
+                xb, yb, vb = xb.to(device), yb.unsqueeze(1).to(device), vb.unsqueeze(1).to(device)
+                with torch.autocast('cuda'):
+                    lg = model(xb); l = loss_fn(lg, yb, vb)
+                va_sum += l.item() * xb.size(0)
+                a, b, c = confusion(lg, yb, vb, cfg['threshold']); TP += a; FP += b; FN += c
+        va_loss = va_sum / len(val_ds)
+        d, p, r = dice_prec_rec(TP, FP, FN)
+        sched.step(d)
+        lr_dec_now = opt.param_groups[0]['lr']; lr_enc_now = opt.param_groups[1]['lr'] if full else 0.0
+        gn_ok = [v for v in gn if np.isfinite(v)] or [float('nan')]     # GradScaler may return inf in the first few epochs
+        hist.append(dict(epoch=ep, train_loss=tr_loss, val_loss=va_loss, val_dice=d, val_precision=p, val_recall=r,
+                         lr=lr_dec_now, lr_enc=lr_enc_now, grad_norm_mean=np.mean(gn_ok), grad_norm_max=np.max(gn_ok)))
+        pd.DataFrame(hist).to_csv(out / 'history.csv', index=False)           # Save history after every epoch
+        print(f"Ep {ep:03d} | tr={tr_loss:.4f} va={va_loss:.4f} dice={d:.4f} P={p:.3f} R={r:.3f} "
+              f"| lr={lr_dec_now:.1e}/{lr_enc_now:.1e} gn={np.mean(gn_ok):.2f}/{np.max(gn_ok):.1f} ({time.time()-t0:.0f}s)")
+        if d > best + cfg['min_delta']:
+            best, bad = d, 0
+            torch.save(dict(model_state=model.state_dict(), **meta, epoch=ep, val_dice=d), out / 'best_model.pth')
+            print(f"   ↳ best (dice={best:.4f})")
+        else:
+            bad += 1
+            if bad >= cfg['patience']:
+                print(f"Early stopping at epoch {ep}"); break
+    del model, opt; torch.cuda.empty_cache()
+    return best
+
+
+# %% Cell 9: Run
+if RUN_SELFTEST_ONLY:
+    selftest(CFG)
+    print("\nSelf-test موفق بود. RUN_SELFTEST_ONLY را False کنید و Cell را دوباره اجرا کنید.")
+else:
+    summary = []
+    for exp in EXPERIMENTS:
+        cfg = copy.deepcopy(CFG); cfg.update({k: v for k, v in exp.items() if k != 'name'})
+        root = OUT_ROOT / exp['name']
+        print("=" * 60 + f"\nآزمایش: {exp['name']}  →  {root}\n" + "=" * 60)
+        for k in cfg['folds']:
+            if (root / f'fold_{k}' / 'best_model.pth').exists() and not exp.get('overwrite', False):
+                print(f"Fold {k} قبلاً آموزش دیده؛ رد شد (برای تکرار overwrite=True بگذارید)"); continue
+            summary.append(dict(experiment=exp['name'], fold=k, best_val_dice=train_fold(k, cfg, root)))
+            torch.cuda.empty_cache()
+    if summary:
+        S = pd.DataFrame(summary); print(S.to_string(index=False))
+        print(S.groupby('experiment').best_val_dice.agg(['mean', 'std']))
