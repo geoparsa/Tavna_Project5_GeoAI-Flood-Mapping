@@ -139,7 +139,102 @@ Patches that do not satisfy these conditions are excluded.
 
 When a patch extends beyond the raster boundaries, the missing input areas are padded with the NoData value (`-9999`), while the corresponding target areas are assigned the ignore label (`255`).
 
-## 6. HDF5 Dataset Generation
+
+## 6. Data Augmentation
+
+### 6.1 Overview
+
+An adaptive patch-level augmentation strategy was implemented to address the imbalance among flood-related patch groups.
+
+The augmentation procedure consists of two main stages:
+
+1. **Adaptive Oversampling:** Increasing the number of patches in underrepresented flood groups.
+2. **D4 Geometric Transformations:** Applying spatial transformations to the selected patches and their corresponding segmentation masks.
+
+The augmentation process is performed independently for each fold and study region.
+
+### 6.2 Adaptive Oversampling
+
+Training patches are categorized into four flood groups:
+
+- Very Low
+- Low
+- Medium
+- High
+
+The group assignments are obtained from the patch-level analysis file.
+
+The median number of patches across non-empty flood groups is used as the reference count.
+
+For underrepresented groups, the target number of samples is calculated using:
+
+\[
+N_{\text{target}} =
+\left\lceil \sqrt{N_{\text{group}}\times N_{\text{median}}}\right\rceil
+\]
+
+The resulting target is limited to a maximum increase of 50% relative to the original group size.
+
+Groups that are not underrepresented retain their original sample counts.
+
+Additional patches are selected through random sampling with replacement. All original patches are preserved, and no original non-flood patches are removed.
+
+### 6.3 D4 Geometric Transformations
+
+Seven non-identity geometric transformations are used, based on the D4 symmetry group of a square:
+
+- Rotations by 90°, 180°, and 270°.
+- Horizontal flipping.
+- Horizontal flipping combined with rotations of 90°, 180°, and 270°.
+
+The same spatial transformation is applied to both the input image and its corresponding segmentation mask to preserve pixel-level alignment.
+
+No radiometric or spectral transformations are applied.
+
+### 6.4 Fold and Split Integrity
+
+Augmentation is performed exclusively on the training split.
+
+The following rules are enforced:
+
+- All original training patches are retained.
+- Additional samples are generated only from training patches.
+- Validation and test samples remain unchanged.
+- No augmented samples are introduced into validation or test sets.
+- Original patch identifiers are preserved through the `source_patch_id` field.
+
+### 6.5 Reproducibility
+
+A fixed random seed of 42 is used.
+
+Deterministic seed generation based on the fold, region, group, and source patch identifiers ensures reproducible sampling and transformation selection across repeated executions.
+
+### 6.6 Output Structure
+
+For each fold, the augmentation procedure generates:
+
+| File | Description |
+|---|---|
+| `fold_{k}_augmented.h5` | Original and augmented patches |
+| `fold_{k}_augmented_manifest.csv` | Metadata for all output samples |
+| `fold_{k}_training_manifest.csv` | Training samples and their output indices |
+
+The augmented HDF5 file preserves the original data arrays and includes additional metadata:
+
+- `source_patch_id`
+- `is_augmented`
+- `split`
+- `transform`
+- `flood_group`
+
+These fields support sample tracking, split verification, and reproducibility.
+
+---
+
+**Note:** Augmentation is applied after the original spatial cross-validation split has been established. Therefore, the validation and test sets are kept free from augmented training samples.
+
+
+## 7. HDF5 Dataset Generation
 
 Accepted patches are stored in HDF5 format to facilitate efficient loading during deep learning experiments.
 
