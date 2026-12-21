@@ -1,0 +1,398 @@
+# =====================================================================
+#Each Fold × each Threshold, in both Pixel-based and Patch-based modes
+# For the "new" models (trained with UNet_fixed / SegFormer_fixed_v2 / DeepLab_fixed)
+# Each model produces one Excel file with three sheets:
+#   Pixel    : Each Fold at each Threshold (IoU, Dice, Precision, Recall, OA) + mean and std
+#   Patch    : Same metrics, averaged across patches (you can choose the rule for empty patches)
+#   Best_Threshold : Best Threshold for each mode + selection stability
+# One summary Excel file for all three models: Best_Threshold_all_models.xlsx
+# Requirements: Drive mount, GPU, and (for DeepLab) pip install segmentation-models-pytorch
+# =====================================================================
+import json, shutil
+from pathlib import Path
+import numpy as np, pandas as pd, h5py
+import torch, torch.nn as nn, torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+from google.colab import drive; drive.mount('/content/drive')
+!pip install -q segmentation-models-pytorch terratorch
+# ---------------- Settings ----------------
+AUG_DIR  = Path('/content/drive/MyDrive/Train_Test_validation_fixed/Augmented_Folds')
+OUT_DIR  = Path('/content/drive/MyDrive/Model/Step7_simple')
+FOLDS      = [1, 2, 3, 4, 5]
+THRESHOLDS = [0.5, 0.6, 0.7, 0.8, 0.9]
+EMPTY_RULE = "exclude"      # Rule for empty patches (no flood) in Patch-based evaluation:
+                            #   "exclude": Empty patches are excluded (recommended)
+                            #   "one"    : An empty patch gets a score of 1 if the model predicts nothing, and 0 if it produces false alarms
+                            #   "zero"   : Empty patches always get a score of 0
+SELECT_BY  = "Dice"         # Metric used to select the best Threshold
+
+# The experiment folder to evaluate (same name as in EXPERIMENTS)
+MODELS = {
+    "UNet":       dict(enabled=True, run_dir=Path('/content/drive/MyDrive/Model/UNet/second_train/lr1e-4')),
+    "SegFormer":  dict(enabled=True, run_dir=Path('/content/drive/MyDrive/Model/Segformer/Second_train/mitb2_pretrained')),
+    "DeepLabV3+": dict(enabled=True, run_dir=Path('/content/drive/MyDrive/Model/Deeplabv3+/second_train/resnet34_scratch')),
+    # --- TerraMind: two training modes (both use the same loader) ---
+    "TerraMind-Frozen": dict(enabled=True, run_dir=Path('/content/drive/MyDrive/Model/Transfer_Learning/First_train/tm_small_frozen')),
+    "TerraMind-Full":   dict(enabled=True, run_dir=Path('/content/drive/MyDrive/Model/Transfer_Learning/secend_train_full/tm_small_full')),   # Set enabled=False if training has not been completed yet
+}
+BATCH, NODATA_TH, IGNORE, FLOOD = 8, -9000.0, 255, 1
+# -----------------------------------------
+
+
+# =====================================================================
+# Section A: Calculate metrics from pixel counts (no model needed)
+# =====================================================================
+def _m(tp, fp, fn, tn):
+    e = 1e-12
+    return dict(IoU=tp / (tp + fp + fn + e), Dice=2 * tp / (2 * tp + fp + fn + e),
+                Precision=tp / (tp + fp + e), Recall=tp / (tp + fn + e), OA=(tp + tn) / (tp + fp + fn + tn + e))
+
+COLS = ["IoU", "Dice", "Precision", "Recall", "OA"]
+
+
+def pixel_table(g):
+    """Pixel-based: first sum TP/FP/FN/TN across all pixels, then calculate the metrics."""
+    return _m(g.tp.sum(), g.fp.sum(), g.fn.sum(), g.tn.sum())
+
+
+def patch_table(g, rule):
+    """Patch-based: calculate metrics for each patch separately, then take the mean."""
+    rows = []
+    for r in g.itertuples():
+        empty = (r.tp + r.fn) == 0
+        if empty and rule == "exclude":
+            continue
+        if empty and rule in ("one", "zero"):
+            ok = (rule == "one") and r.fp == 0
+            v = 1.0 if ok else 0.0
+            rows.append(dict(IoU=v, Dice=v, Precision=v, Recall=v, OA=_m(r.tp, r.fp, r.fn, r.tn)["OA"]))
+            continue
+        rows.append(_m(r.tp, r.fp, r.fn, r.tn))
+    return pd.DataFrame(rows).mean().to_dict() if rows else {c: np.nan for c in COLS}
+
+
+def build_model_tables(C, rule=EMPTY_RULE, select_by=SELECT_BY):
+    """C: counts for each patch of one model; columns: fold, thr, tp, fp, fn, tn."""
+    out = {}
+    for kind, fn in (("Pixel", pixel_table), ("Patch", lambda g: patch_table(g, rule))):
+        rows = [dict(Fold=f"Fold_{k}", Threshold=t, **fn(g)) for (k, t), g in C.groupby(["fold", "thr"])]
+        T = pd.DataFrame(rows).sort_values(["Threshold", "Fold"]).reset_index(drop=True)
+        blocks = []
+        for t, g in T.groupby("Threshold"):
+            blocks += [g, pd.DataFrame([dict(Fold="mean", Threshold=t, **g[COLS].mean().to_dict()),
+                                        dict(Fold="std", Threshold=t, **g[COLS].std().to_dict())])]
+        out[kind] = pd.concat(blocks, ignore_index=True)
+        # Best Threshold
+        per = T.pivot(index="Threshold", columns="Fold", values=select_by)
+        mean_by_t = per.mean(axis=1)
+        best_t = float(mean_by_t.idxmax())
+        fold_best = per.idxmax(axis=0)                     # Best Threshold for each Fold
+        out[kind + "_best"] = dict(best_threshold=best_t, best_mean=float(mean_by_t.max()), at_0_5=float(mean_by_t.get(0.5, np.nan)),
+                                   mean_by_threshold=mean_by_t, fold_best=fold_best.to_dict(),
+                                   best_std=float(per.loc[best_t].std()))
+    return out
+
+
+def best_summary(name, tabs):
+    rows = []
+    for kind in ("Pixel", "Patch"):
+        b = tabs[kind + "_best"]; fb = list(b["fold_best"].values())
+        spread = max(fb) - min(fb)
+        rows.append({"Model": name, "Type": kind, f"Best Threshold (by mean {SELECT_BY})": b["best_threshold"],
+                     f"{SELECT_BY} at best": round(b["best_mean"], 4), f"{SELECT_BY} at 0.5": round(b["at_0_5"], 4),
+                     "Gain vs 0.5": round(b["best_mean"] - b["at_0_5"], 4),
+                     "Per-fold best thresholds": " / ".join(f"{x:.1f}" for x in fb),
+                     "Stability": "Stable" if spread <= 0.1001 else ("Relatively stable" if spread <= 0.2001 else "Unstable")})
+    return rows
+
+
+# --- MARKER: End of Section A (the remaining sections require a GPU and model) ---
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Device:", device)
+if device.type == "cpu":
+    raise SystemExit("GPU is not active. Runtime > Change runtime type > T4 GPU")
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# =====================================================================
+# Section B: Load the new models (each Fold uses its own normalization and the same mask)
+# =====================================================================
+class DoubleConv(nn.Module):
+    def __init__(self, i, o):
+        super().__init__()
+        self.net = nn.Sequential(nn.Conv2d(i, o, 3, padding=1, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True),
+                                 nn.Conv2d(o, o, 3, padding=1, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True))
+    def forward(self, x): return self.net(x)
+
+class UNet(nn.Module):
+    def __init__(self, in_channels=13, out_channels=1, base_filters=64, depth=4):
+        super().__init__()
+        chs = [base_filters * (2 ** i) for i in range(depth)]
+        self.enc = nn.ModuleList(); prev = in_channels
+        for c in chs: self.enc.append(DoubleConv(prev, c)); prev = c
+        self.pool = nn.MaxPool2d(2); self.bottleneck = DoubleConv(chs[-1], chs[-1] * 2)
+        self.up, self.dec = nn.ModuleList(), nn.ModuleList(); prev = chs[-1] * 2
+        for c in reversed(chs):
+            self.up.append(nn.ConvTranspose2d(prev, c, 2, stride=2)); self.dec.append(DoubleConv(c * 2, c)); prev = c
+        self.head = nn.Conv2d(chs[0], out_channels, 1)
+    def forward(self, x):
+        skips = []
+        for e in self.enc: x = e(x); skips.append(x); x = self.pool(x)
+        x = self.bottleneck(x)
+        for up, dec, s in zip(self.up, self.dec, reversed(skips)): x = dec(torch.cat([s, up(x)], 1))
+        return self.head(x)
+
+
+def load_unet(k, run_dir):
+    ck = torch.load(run_dir / f"fold_{k}" / "best_model.pth", map_location=device, weights_only=False)
+    m = UNet(13, 1, ck["config"]["base_filters"], ck["config"]["depth"]); m.load_state_dict(ck["model_state"])
+    return m, ck["norm_mean"], ck["norm_std"], (lambda mod, x: mod(x))
+
+
+def load_segformer(k, run_dir):
+    from transformers import SegformerConfig, SegformerForSemanticSegmentation
+    fd = run_dir / f"Fold_{k}"; cj = json.load(open(fd / "config.json"))
+    conf = SegformerConfig.from_pretrained(cj["BACKBONE"], num_labels=1); conf.num_channels = int(cj.get("input_channels", 13))
+    m = SegformerForSemanticSegmentation(conf); m.load_state_dict(torch.load(fd / "best.pt", map_location=device, weights_only=True))
+    def fwd(mod, x):
+        lg = mod(pixel_values=x).logits
+        return F.interpolate(lg, size=x.shape[-2:], mode="bilinear", align_corners=False)
+    return m, cj["norm_mean"], cj["norm_std"], fwd
+
+
+def load_deeplab(k, run_dir):
+    import segmentation_models_pytorch as smp
+    fd = run_dir / f"fold_{k}"; rc = json.load(open(fd / "run_config.json"))
+    m = smp.DeepLabV3Plus(encoder_name=rc["cfg"]["encoder"], encoder_weights=None, in_channels=13, classes=1)
+    m.load_state_dict(torch.load(fd / "best.pth", map_location=device))
+    return m, rc["norm_mean"], rc["norm_std"], (lambda mod, x: mod(x))
+
+
+# ===== TERRAMIND MODEL (BEGIN) =====
+import torch.nn.functional as F
+
+# Channel order in the H5 file:
+# 0 S1_post_VV | 1 S1_post_VH | 2 S1_pre_VV | 3 S1_pre_VH | 4 DEM | 5 slope | 6 permanent_water_2019
+# 7 S2_B2 | 8 S2_B3 | 9 S2_B4 | 10 S2_B8 | 11 S2_B11 | 12 S2_B12
+S2_BANDS_TM = ["BLUE", "GREEN", "RED", "NIR_BROAD", "SWIR_1", "SWIR_2"]   # = B2, B3, B4, B8 (broad), B11, B12
+IDX_S1, IDX_DEM = [0, 1], [4]
+IDX_S2 = [7, 8, 9, 10, 11, 12]
+IDX_AUX = [2, 3, 5, 6]            # S1_pre_VV/VH, slope, permanent_water → Late Fusion
+
+
+def build_backbone(name, pretrained):
+    try:
+        from terratorch import BACKBONE_REGISTRY
+    except ImportError:
+        from terratorch.registry import BACKBONE_REGISTRY
+    kw = dict(pretrained=pretrained, modalities=["S2L2A", "S1GRD", "DEM"], bands={"S2L2A": S2_BANDS_TM})
+    try:
+        return BACKBONE_REGISTRY.build(name, merge_method="mean", **kw)
+    except TypeError:
+        print("هشدار: merge_method پذیرفته نشد؛ با مقدار پیش‌فرض ساخته می‌شود")
+        return BACKBONE_REGISTRY.build(name, **kw)
+
+
+def tokens_to_map(t, g):
+    if t.dim() == 4:
+        return t
+    if t.shape[1] == g * g + 1:           # Remove CLS token if present
+        t = t[:, 1:]
+    B, N, D = t.shape
+    return t.transpose(1, 2).reshape(B, D, g, g)
+
+
+def cbr(i, o, k=3):
+    return nn.Sequential(nn.Conv2d(i, o, k, padding=k // 2, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True))
+
+
+class Pyramid(nn.Module):
+    """ViT tokens have the same resolution; learnable layers convert them into a four-level pyramid (4x, 2x, 1x, 0.5x)."""
+    def __init__(self, D, C):
+        super().__init__()
+        self.p0 = nn.Sequential(nn.ConvTranspose2d(D, C, 2, 2), nn.BatchNorm2d(C), nn.GELU(), nn.ConvTranspose2d(C, C, 2, 2))
+        self.p1 = nn.ConvTranspose2d(D, C, 2, 2)
+        self.p2 = nn.Conv2d(D, C, 1)
+        self.p3 = nn.Sequential(nn.Conv2d(D, C, 1), nn.MaxPool2d(2))
+    def forward(self, fs):
+        return [self.p0(fs[0]), self.p1(fs[1]), self.p2(fs[2]), self.p3(fs[3])]
+
+
+class UperHead(nn.Module):
+    """UperNet: PPM on the deepest level + top-down FPN + concatenation of all levels at the highest resolution."""
+    def __init__(self, C, scales=(1, 2, 3, 6)):
+        super().__init__()
+        self.ppm = nn.ModuleList([nn.Sequential(nn.AdaptiveAvgPool2d(s), cbr(C, C, 1)) for s in scales])
+        self.bott = cbr(C * (1 + len(scales)), C)
+        self.lat = nn.ModuleList([cbr(C, C, 1) for _ in range(3)])
+        self.fpn = nn.ModuleList([cbr(C, C) for _ in range(3)])
+        self.fuse = cbr(4 * C, C)
+    def forward(self, fs):
+        up = lambda a, ref: F.interpolate(a, size=ref.shape[-2:], mode="bilinear", align_corners=False)
+        top = fs[-1]
+        lat = [l(f) for l, f in zip(self.lat, fs[:-1])]
+        lat.append(self.bott(torch.cat([top] + [up(m(top), top) for m in self.ppm], 1)))
+        for i in range(3, 0, -1):
+            lat[i - 1] = lat[i - 1] + up(lat[i], lat[i - 1])
+        outs = [self.fpn[i](lat[i]) for i in range(3)] + [lat[3]]
+        outs = [outs[0]] + [up(o, outs[0]) for o in outs[1:]]
+        return self.fuse(torch.cat(outs, 1))
+
+
+class TerraMindSeg(nn.Module):
+    def __init__(self, backbone_name, enc_size=224, pretrained=True, dec_ch=256, aux_feat=32):
+        super().__init__()
+        assert enc_size % 16 == 0, "enc_size باید مضرب ۱۶ باشد"
+        self.enc_size = enc_size
+        self.train_encoder = True
+        self.backbone = build_backbone(backbone_name, pretrained)
+        # A test forward pass (CPU) to determine the number of layers, token dimensions, and token grid
+        was = self.backbone.training
+        self.backbone.eval()
+        with torch.no_grad():
+            feats = self._encode(torch.zeros(1, 13, enc_size, enc_size))
+        self.backbone.train(was)
+        L = len(feats)
+        self.n_layers = L
+        self.sel = [L // 4 - 1, L // 2 - 1, 3 * L // 4 - 1, L - 1]       # base/small/tiny: [2,5,8,11]
+        self.dim, N = feats[0].shape[-1], feats[0].shape[1]
+        g = int(round(N ** 0.5))
+        if g * g != N:
+            g = int(round((N - 1) ** 0.5))
+            assert g * g == N - 1, f"تعداد توکن‌ها ({N}) مربع کامل نیست؛ merge_method را بررسی کنید"
+        self.g = g
+        self.neck = Pyramid(self.dim, dec_ch)
+        self.uper = UperHead(dec_ch)
+        self.aux = nn.Sequential(cbr(len(IDX_AUX), aux_feat), cbr(aux_feat, aux_feat))
+        self.head = nn.Sequential(cbr(dec_ch + aux_feat, 64), nn.Conv2d(64, 1, 1))
+
+    def set_encoder_trainable(self, flag):
+        self.train_encoder = bool(flag)
+        for p in self.backbone.parameters():
+            p.requires_grad = bool(flag)
+
+    def _encode(self, x):
+        if x.shape[-1] != self.enc_size or x.shape[-2] != self.enc_size:
+            x = F.interpolate(x, size=(self.enc_size, self.enc_size), mode="bilinear", align_corners=False)
+        inp = {"S2L2A": x[:, IDX_S2], "S1GRD": x[:, IDX_S1], "DEM": x[:, IDX_DEM]}
+        with torch.set_grad_enabled(self.train_encoder and torch.is_grad_enabled()):
+            out = self.backbone(inp)
+        if torch.is_tensor(out):
+            raise RuntimeError("خروجی انکودر یک Tensor است؛ انتظار لیست خروجی لایه‌ها را داشتیم. نسخه‌ی TerraTorch را بررسی کنید.")
+        return list(out)
+
+    def forward(self, x):                                    # x: (B,13,H,W), normalized
+        H, W = x.shape[-2:]
+        feats = self._encode(x)
+        maps = [tokens_to_map(feats[i], self.g) for i in self.sel]
+        d = self.uper(self.neck(maps))
+        d = F.interpolate(d, size=(H, W), mode="bilinear", align_corners=False)
+        a = self.aux(x[:, IDX_AUX])                          # Late Fusion at full resolution
+        return self.head(torch.cat([d, a], 1))
+# ===== TERRAMIND MODEL (END) =====
+
+
+def _load_terramind_ckpt(k, run_dir):
+    ck = torch.load(run_dir / f"fold_{k}" / "best_model.pth", map_location=device, weights_only=False)
+    c = ck["config"]
+    m = TerraMindSeg(c["backbone"], c["enc_size"], pretrained=False, dec_ch=c["dec_ch"], aux_feat=c["aux_feat"])
+    m.load_state_dict(ck["model_state"])
+    return m, ck, run_dir / f"fold_{k}" / "history.csv"
+
+
+def load_terramind(k, run_dir):            # For the "Overfitting Table" script (returns 5 values)
+    m, ck, hp = _load_terramind_ckpt(k, run_dir)
+    return m, ck["norm_mean"], ck["norm_std"], (lambda mod, x: mod(x)), hp
+
+
+def load_terramind_step7(k, run_dir):      # For the "Step 7 / Threshold" script (returns 4 values)
+    m, ck, _ = _load_terramind_ckpt(k, run_dir)
+    return m, ck["norm_mean"], ck["norm_std"], (lambda mod, x: mod(x))
+
+
+LOADERS = {"UNet": load_unet, "SegFormer": load_segformer, "DeepLabV3+": load_deeplab, "TerraMind-Frozen": load_terramind_step7, "TerraMind-Full": load_terramind_step7}
+
+
+def bad_pixels(x):          # x: (13,H,W), raw input before normalization
+    nodata = (~np.isfinite(x) | (x < NODATA_TH)).any(axis=0)
+    s2 = x[7:13]
+    return (nodata
+            | (s2 == 0).all(axis=0)
+            | (x[10] <= 0)
+            | (s2 < -0.05).any(axis=0))
+
+
+class EvalDS(Dataset):
+    def __init__(self, h5, idx, mean, std):
+        self.h5p, self.idx, self._h5 = str(h5), np.asarray(idx, np.int64), None
+        self.mean = np.asarray(mean, np.float32)[:, None, None]; self.std = np.asarray(std, np.float32)[:, None, None]
+    def __len__(self): return len(self.idx)
+    def __getitem__(self, i):
+        if self._h5 is None: self._h5 = h5py.File(self.h5p, "r")
+        x = np.asarray(self._h5["X"][int(self.idx[i])], np.float32); y = np.squeeze(np.asarray(self._h5["Y"][int(self.idx[i])]))
+        bad = bad_pixels(x); valid = ~bad & (y != IGNORE); target = (y == FLOOD) & valid
+        x = (x - self.mean) / self.std; x[:, bad] = 0.0
+        return torch.from_numpy(np.ascontiguousarray(x)), torch.from_numpy(target), torch.from_numpy(valid)
+
+
+@torch.no_grad()
+def patch_counts(model, fwd, ds):
+    thr = torch.tensor(THRESHOLDS, device=device).view(1, -1, 1, 1); out = []
+    for xb, tb, vb in DataLoader(ds, batch_size=BATCH, shuffle=False, num_workers=0):
+        xb, tb, vb = xb.to(device), tb.to(device), vb.to(device)
+        prob = torch.sigmoid(fwd(model, xb).float())[:, :1]
+        pred = (prob >= thr) & vb[:, None]; t = tb[:, None]
+        tp = (pred & t).sum((2, 3)); fp = (pred & ~t).sum((2, 3)); fn = t.sum((2, 3)) - tp
+        tn = vb[:, None].sum((2, 3)) - tp - fp - fn
+        out.append(torch.stack([tp, fp, fn, tn], -1).cpu().numpy())
+    return np.concatenate(out).astype(np.int64)         # (n_patch, n_thr, 4)
+
+
+def local_h5(k):
+    src = AUG_DIR / f"fold_{k}_augmented.h5"; dst = Path("/content") / src.name
+    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+        print(f"  کپی {src.name} ..."); shutil.copy(str(src), str(dst))
+    return dst
+
+
+# =====================================================================
+# Section C: Run
+# =====================================================================
+all_best = []
+for name, cfg in MODELS.items():
+    if not cfg["enabled"]: continue
+    if not cfg["run_dir"].exists():
+        print(f"\n[{name}] پوشه‌ی آزمایش پیدا نشد؛ رد شد: {cfg['run_dir']}"); continue
+    print(f"\n########## {name} ##########")
+    rows = []
+    for k in FOLDS:
+        df = pd.read_csv(AUG_DIR / f"fold_{k}_augmented_manifest.csv"); df["split"] = df["split"].astype(str).str.strip().str.lower()
+        va = df[(df.split == "validation") & (df.is_augmented == 0)]
+        model, mean, std, fwd = LOADERS[name](k, cfg["run_dir"]); model.to(device).eval()
+        cnt = patch_counts(model, fwd, EvalDS(local_h5(k), va.output_index.values, mean, std))
+        print(f"  Fold {k}: {len(va)} Patch ✓")
+        for j in range(len(va)):
+            for ti, t in enumerate(THRESHOLDS):
+                rows.append((k, int(va.output_index.iloc[j]), t, *cnt[j, ti]))
+        del model; torch.cuda.empty_cache()
+    C = pd.DataFrame(rows, columns=["fold", "output_index", "thr", "tp", "fp", "fn", "tn"])
+    C.to_csv(OUT_DIR / f"{name.replace('+', 'plus')}_per_patch_counts.csv", index=False)
+    tabs = build_model_tables(C)
+    summ = pd.DataFrame(best_summary(name, tabs)); all_best.append(summ)
+    with pd.ExcelWriter(OUT_DIR / f"{name.replace('+', 'plus')}_metrics.xlsx") as w:
+        tabs["Pixel"].round(4).to_excel(w, sheet_name="Pixel", index=False)
+        tabs["Patch"].round(4).to_excel(w, sheet_name="Patch", index=False)
+        summ.to_excel(w, sheet_name="Best_Threshold", index=False)
+    print(summ.to_string(index=False))
+
+if all_best:
+    final = pd.concat(all_best, ignore_index=True)
+    fp = OUT_DIR / "Best_Threshold_all_models.xlsx"
+    if fp.exists():      # Keep rows for models not run this time (do not overwrite the entire file)
+        old = pd.read_excel(fp)
+        final = pd.concat([old[~old["Model"].isin(final["Model"])], final], ignore_index=True)
+    final.to_excel(fp, index=False)
+    print("\n" + "=" * 80 + f"\nSummary: Best Threshold for each model (based on mean {SELECT_BY} across 5 Folds)\n" + "=" * 80)
+    print(final.to_string(index=False))
+    print(f"\nEmpty patch rule: {EMPTY_RULE} | Files saved in {OUT_DIR}")
