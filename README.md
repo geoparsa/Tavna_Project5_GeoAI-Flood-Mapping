@@ -1,8 +1,9 @@
-Tavna_Project5_GeoAI-Flood-Mapping
 
-Multi-Source Deep Learning and Classical Approaches for Flood Mapping in Iran
+# Tavna_Project5_GeoAI-Flood-Mapping
 
-1. Project Overview
+# Multi-Source Deep Learning and Classical Approaches for Flood Mapping in Iran
+
+## 1. Project Overview
 
 This project focuses on developing and evaluating a multi-source flood mapping framework using satellite remote sensing data and deep learning techniques.
 
@@ -10,7 +11,7 @@ The framework integrates Sentinel-1 SAR, Sentinel-2 multispectral imagery, Digit
 
 The study investigates five deep learning configurations and a classical threshold-based approach across flood-affected regions in Iran.
 
-2. Research Objectives
+## 2. Research Objectives
 
 - Develop a multi-source flood mapping framework using satellite and terrain data.
 - Evaluate different semantic segmentation architectures.
@@ -20,46 +21,46 @@ The study investigates five deep learning configurations and a classical thresho
 - Analyze flood detection errors and spatial prediction patterns.
 - Assess model generalization using five-fold spatial cross-validation.
 
-3. Study Areas
+## 3. Study Areas
 
 The study focuses on two flood-affected regions in Iran:
 
-- Golestan Province
-- Khuzestan Province
+- **Golestan Province**
+- **Khuzestan Province**
 
 The experiments are based on the 2019 flood events in these regions.
 
-4. Data Sources and Input Features
+## 4. Data Sources and Input Features
 
 The framework uses multiple remote sensing and auxiliary datasets:
 
-- Sentinel-1 SAR: Pre-event and post-event VV and VH polarization bands.
-- Sentinel-2: Six multispectral bands (B2, B3, B4, B8, B11, B12).
-- DEM: Digital Elevation Model.
-- Slope: Terrain slope derived from elevation data.
-- Permanent Water: Permanent water information used as an auxiliary feature.
+- **Sentinel-1 SAR:** Pre-event and post-event VV and VH polarization bands.
+- **Sentinel-2:** Six multispectral bands (B2, B3, B4, B8, B11, B12).
+- **DEM:** Digital Elevation Model.
+- **Slope:** Terrain slope derived from elevation data.
+- **Permanent Water:** Permanent water information used as an auxiliary feature.
 
-The integrated dataset contains 13 input channels and is divided into 256 × 256 pixel patches.
+The integrated dataset contains **13 input channels** and is divided into **256 × 256 pixel patches**.
 
 Reference flood labels are used for model training and evaluation, with separate handling of ignored pixels.
 
-5. Implemented Methods
+## 5. Implemented Methods
 
-5.1 Deep Learning Models
+### 5.1 Deep Learning Models
 
 Five deep learning configurations are implemented:
 
-- U-Net: Convolutional neural network for semantic segmentation.
-- DeepLabV3+: Encoder-decoder segmentation architecture with atrous spatial pyramid pooling.
-- SegFormer: Transformer-based semantic segmentation architecture.
-- TerraMind-Frozen: A geospatial foundation model configuration with a frozen pre-trained encoder.
-- TerraMind-Full: A TerraMind configuration with full fine-tuning.
+- **U-Net:** Convolutional neural network for semantic segmentation.
+- **DeepLabV3+:** Encoder-decoder segmentation architecture with atrous spatial pyramid pooling.
+- **SegFormer:** Transformer-based semantic segmentation architecture.
+- **TerraMind-Frozen:** A geospatial foundation model configuration with a frozen pre-trained encoder.
+- **TerraMind-Full:** A TerraMind configuration with full fine-tuning.
 
-5.2 Classical Approach
+### 5.2 Classical Approach
 
-- Otsu Thresholding: A threshold-based flood detection method using SAR backscatter information, with parameter optimization based on validation data.
+- **Otsu Thresholding:** A threshold-based flood detection method using SAR backscatter information, with parameter optimization based on validation data.
 
-6. Methodology and Workflow
+## 6. Methodology and Workflow
 
 The project workflow consists of the following stages:
 
@@ -76,25 +77,26 @@ The project workflow consists of the following stages:
 11. Flood probability and binary map generation.
 12. Spatial error analysis and comparative evaluation.
 
-7. Evaluation Metrics
+## 7. Evaluation Metrics
 
 Model performance is assessed using the following metrics:
 
-- Intersection over Union (IoU)
-- Dice Score
-- Precision
-- Recall
-- Overall Accuracy (OA)
+- **Intersection over Union (IoU)**
+- **Dice Score**
+- **Precision**
+- **Recall**
+- **Overall Accuracy (OA)**
 
 Two evaluation strategies are considered:
 
-- Pixel-Based Evaluation: Metrics are calculated using aggregated pixel-level confusion matrix counts.
-- Patch-Based Evaluation: Metrics are calculated for individual patches and then averaged.
+- **Pixel-Based Evaluation:** Metrics are calculated using aggregated pixel-level confusion matrix counts.
+- **Patch-Based Evaluation:** Metrics are calculated for individual patches and then averaged.
 
 The five-fold results are summarized using mean and standard deviation.
 
-8. Repository Structure
+## 8. Repository Structure
 
+```text
 Tavna_Project5_GeoAI-Flood-Mapping/
 │
 ├── docs/          # Project documentation
@@ -106,8 +108,9 @@ Tavna_Project5_GeoAI-Flood-Mapping/
 ├── results/       # Experimental outputs and evaluation results
 ├── figures/       # Research figures, maps, and visualizations
 └── README.md
+```
 
-9. Results
+## 9. Results
 
 The project includes:
 
@@ -119,23 +122,23 @@ The project includes:
 - Five-fold cross-validation statistical summaries.
 - Reference flood maps for the study areas.
 
-Detailed result descriptions and organization are available in the "results" (results/) directory.
+Detailed result descriptions and organization are available in the [results](results/) directory.
 
-Research figures and comparative visualizations are available in the "figures" (figures/) directory.
+Research figures and comparative visualizations are available in the [figures](figures/) directory.
 
-10. Data Availability
+## 10. Data Availability
 
 Due to their size, large raw datasets, processed HDF5 datasets, and model checkpoints are not necessarily included in this GitHub repository.
 
 Data sources, dataset characteristics, preprocessing procedures, and relevant metadata are documented separately.
 
-11. Project Status
+## 11. Project Status
 
-Implementation and experimental evaluation completed.
+**Implementation and experimental evaluation completed.**
 
 The project includes multi-source dataset preparation, five deep learning configurations, an Otsu-based classical approach, five-fold spatial cross-validation, quantitative evaluation, and flood map generation.
 
-12. Limitations
+## 12. Limitations
 
 Potential limitations include:
 
