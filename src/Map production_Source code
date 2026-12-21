@@ -1,0 +1,383 @@
+# =====================================================================
+# Create binary flood maps for each model and each area
+# Out-of-training approach:
+#   - Validation patches: evaluated only with the Fold model that did not see them
+#   - Test patches: average probability from all 5 Fold models
+#   - Threshold = 0.5; invalid pixels / pixels outside patches = 255 (NoData)
+# Output for each model in its out_dir:
+#   <Model>_<region>_binary.tif       (0 = non-flood, 1 = flood, 255 = NoData)
+#   <Model>_<region>_probability.tif  (flood probability, NoData = -9999)
+#   <Model>_<region>_error.tif        (0 = TN, 1 = TP, 2 = FP, 3 = FN, 255 = NoData)
+# In Reference/: ground-truth labels and a map showing which patches belong to Validation/Test
+# =====================================================================
+!pip install -q rasterio terratorch
+import json
+from pathlib import Path
+import numpy as np, pandas as pd, h5py
+import torch, torch.nn as nn, torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+import rasterio
+from rasterio.crs import CRS
+from rasterio.transform import Affine
+from google.colab import drive; drive.mount('/content/drive')
+# ---------------- Settings ----------------
+BASE        = Path('/content/drive/MyDrive/Train_Test_validation_fixed')
+NON_AUG_DIR = BASE / 'non_Augmented_folds'
+H5_ORIG     = NON_AUG_DIR / 'combined_dataset.h5'      # Index = patch_id
+PATCH_DIR   = Path('/content/drive/MyDrive/Layer_stack/patches')   # Each region's H5 file (for geographic information)
+REGIONS     = {0: dict(name="Golestan", h5=PATCH_DIR / 'golestan_patches256_n=478_hdf5.h5'),
+               1: dict(name="Khuzestan",   h5=PATCH_DIR / 'Dezful_patches256_n=319_hdf5.h5')}
+REF_DIR     = Path('/content/drive/MyDrive/Model/Maps/Reference')
+FOLDS       = [1, 2, 3, 4, 5]
+THRESHOLD   = 0.5
+P           = 256
+
+MODELS = {
+    "UNet":       dict(enabled=False,
+                       run_dir=Path('/content/drive/MyDrive/Model/UNet/second_train/lr1e-4'),
+                       out_dir=Path('/content/drive/MyDrive/Model/Maps/UNet')),
+    "SegFormer":  dict(enabled=False,
+                       run_dir=Path('/content/drive/MyDrive/Model/Segformer/Second_train/mitb2_pretrained'),
+                       out_dir=Path('/content/drive/MyDrive/Model/Maps/SegFormer')),
+    "DeepLabV3+": dict(enabled=True,
+                       run_dir=Path('/content/drive/MyDrive/Model/Deeplabv3+/second_train/resnet34_scratch'),
+                       out_dir=Path('/content/drive/MyDrive/Model/Maps/DeepLabV3plus')),
+    # --- TerraMind: two training modes (both use the same loader) ---
+    "TerraMind-Frozen": dict(enabled=True,
+                       run_dir=Path('/content/drive/MyDrive/Model/Transfer_Learning/First_train/tm_small_frozen'),
+                       out_dir=Path('/content/drive/MyDrive/Model/Maps/TerraMind-Frozen')),
+    "TerraMind-Full":   dict(enabled=True,      # If it has not been trained yet, set enabled=False
+                       run_dir=Path('/content/drive/MyDrive/Model/Transfer_Learning/secend_train_full/tm_small_full'),
+                       out_dir=Path('/content/drive/MyDrive/Model/Maps/TerraMind-Full')),
+}
+BATCH, NODATA_TH, IGNORE, FLOOD = 8, -9000.0, 255, 1
+# -----------------------------------------
+def invalid_input_pixels(x):          # x: (13,H,W), raw, before normalization
+    nodata = (~np.isfinite(x) | (x < NODATA_TH)).any(axis=0)
+    s2 = x[7:13]
+    return (nodata
+            | (s2 == 0).all(axis=0)
+            | (x[10] <= 0)
+            | (s2 < -0.05).any(axis=0))
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Device:", device)
+if device.type == "cpu": raise SystemExit("GPU فعال نیست.")
+
+def _m(tp, fp, fn, tn):
+    e = 1e-12
+    return dict(IoU=tp / (tp + fp + fn + e), Dice=2 * tp / (2 * tp + fp + fn + e),
+                Precision=tp / (tp + fp + e), Recall=tp / (tp + fn + e), OA=(tp + tn) / (tp + fp + fn + tn + e))
+
+
+class DoubleConv(nn.Module):
+    def __init__(self, i, o):
+        super().__init__()
+        self.net = nn.Sequential(nn.Conv2d(i, o, 3, padding=1, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True),
+                                 nn.Conv2d(o, o, 3, padding=1, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True))
+    def forward(self, x): return self.net(x)
+
+
+class UNet(nn.Module):
+    def __init__(self, in_channels=13, out_channels=1, base_filters=64, depth=4):
+        super().__init__()
+        chs = [base_filters * (2 ** i) for i in range(depth)]
+        self.enc = nn.ModuleList(); prev = in_channels
+        for c in chs: self.enc.append(DoubleConv(prev, c)); prev = c
+        self.pool = nn.MaxPool2d(2); self.bottleneck = DoubleConv(chs[-1], chs[-1] * 2)
+        self.up, self.dec = nn.ModuleList(), nn.ModuleList(); prev = chs[-1] * 2
+        for c in reversed(chs):
+            self.up.append(nn.ConvTranspose2d(prev, c, 2, stride=2)); self.dec.append(DoubleConv(c * 2, c)); prev = c
+        self.head = nn.Conv2d(chs[0], out_channels, 1)
+    def forward(self, x):
+        skips = []
+        for e in self.enc: x = e(x); skips.append(x); x = self.pool(x)
+        x = self.bottleneck(x)
+        for up, dec, s in zip(self.up, self.dec, reversed(skips)): x = dec(torch.cat([s, up(x)], 1))
+        return self.head(x)
+
+
+def load_unet(k, run_dir):
+    ck = torch.load(run_dir / f"fold_{k}" / "best_model.pth", map_location=device, weights_only=False)
+    m = UNet(13, 1, ck["config"]["base_filters"], ck["config"]["depth"]); m.load_state_dict(ck["model_state"])
+    return m, ck["norm_mean"], ck["norm_std"], (lambda mod, x: mod(x))
+
+
+def load_segformer(k, run_dir):
+    from transformers import SegformerConfig, SegformerForSemanticSegmentation
+    fd = run_dir / f"Fold_{k}"; cj = json.load(open(fd / "config.json"))
+    conf = SegformerConfig.from_pretrained(cj["BACKBONE"], num_labels=1); conf.num_channels = int(cj.get("input_channels", 13))
+    m = SegformerForSemanticSegmentation(conf); m.load_state_dict(torch.load(fd / "best.pt", map_location=device, weights_only=True))
+    def fwd(mod, x):
+        lg = mod(pixel_values=x).logits
+        return F.interpolate(lg, size=x.shape[-2:], mode="bilinear", align_corners=False)
+    return m, cj["norm_mean"], cj["norm_std"], fwd
+
+
+def load_deeplab(k, run_dir):
+    import segmentation_models_pytorch as smp
+    fd = run_dir / f"fold_{k}"; rc = json.load(open(fd / "run_config.json"))
+    m = smp.DeepLabV3Plus(encoder_name=rc["cfg"]["encoder"], encoder_weights=None, in_channels=13, classes=1)
+    m.load_state_dict(torch.load(fd / "best.pth", map_location=device))
+    return m, rc["norm_mean"], rc["norm_std"], (lambda mod, x: mod(x))
+
+
+# ===== TERRAMIND MODEL (BEGIN) =====
+import torch.nn.functional as F
+
+# Channel order in H5:
+# 0 S1_post_VV | 1 S1_post_VH | 2 S1_pre_VV | 3 S1_pre_VH | 4 DEM | 5 slope | 6 permanent_water_2019
+# 7 S2_B2 | 8 S2_B3 | 9 S2_B4 | 10 S2_B8 | 11 S2_B11 | 12 S2_B12
+S2_BANDS_TM = ["BLUE", "GREEN", "RED", "NIR_BROAD", "SWIR_1", "SWIR_2"]   # = B2, B3, B4, B8 (broad), B11, B12
+IDX_S1, IDX_DEM = [0, 1], [4]
+IDX_S2 = [7, 8, 9, 10, 11, 12]
+IDX_AUX = [2, 3, 5, 6]            # S1_pre_VV/VH, slope, permanent_water → Late Fusion
+
+
+def build_backbone(name, pretrained):
+    try:
+        from terratorch import BACKBONE_REGISTRY
+    except ImportError:
+        from terratorch.registry import BACKBONE_REGISTRY
+    kw = dict(pretrained=pretrained, modalities=["S2L2A", "S1GRD", "DEM"], bands={"S2L2A": S2_BANDS_TM})
+    try:
+        return BACKBONE_REGISTRY.build(name, merge_method="mean", **kw)
+    except TypeError:
+        print("هشدار: merge_method پذیرفته نشد؛ با مقدار پیش‌فرض ساخته می‌شود")
+        return BACKBONE_REGISTRY.build(name, **kw)
+
+
+def tokens_to_map(t, g):
+    if t.dim() == 4:
+        return t
+    if t.shape[1] == g * g + 1:           # Remove CLS if present
+        t = t[:, 1:]
+    B, N, D = t.shape
+    return t.transpose(1, 2).reshape(B, D, g, g)
+
+
+def cbr(i, o, k=3):
+    return nn.Sequential(nn.Conv2d(i, o, k, padding=k // 2, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True))
+
+
+class Pyramid(nn.Module):
+    """ViT tokens have the same spatial scale; learnable layers convert them into a 4-level pyramid (4x, 2x, 1x, 0.5x)."""
+    def __init__(self, D, C):
+        super().__init__()
+        self.p0 = nn.Sequential(nn.ConvTranspose2d(D, C, 2, 2), nn.BatchNorm2d(C), nn.GELU(), nn.ConvTranspose2d(C, C, 2, 2))
+        self.p1 = nn.ConvTranspose2d(D, C, 2, 2)
+        self.p2 = nn.Conv2d(D, C, 1)
+        self.p3 = nn.Sequential(nn.Conv2d(D, C, 1), nn.MaxPool2d(2))
+    def forward(self, fs):
+        return [self.p0(fs[0]), self.p1(fs[1]), self.p2(fs[2]), self.p3(fs[3])]
+
+
+class UperHead(nn.Module):
+    """UperNet: PPM on the deepest level + top-down FPN + concatenation of all levels at the highest resolution."""
+    def __init__(self, C, scales=(1, 2, 3, 6)):
+        super().__init__()
+        self.ppm = nn.ModuleList([nn.Sequential(nn.AdaptiveAvgPool2d(s), cbr(C, C, 1)) for s in scales])
+        self.bott = cbr(C * (1 + len(scales)), C)
+        self.lat = nn.ModuleList([cbr(C, C, 1) for _ in range(3)])
+        self.fpn = nn.ModuleList([cbr(C, C) for _ in range(3)])
+        self.fuse = cbr(4 * C, C)
+    def forward(self, fs):
+        up = lambda a, ref: F.interpolate(a, size=ref.shape[-2:], mode="bilinear", align_corners=False)
+        top = fs[-1]
+        lat = [l(f) for l, f in zip(self.lat, fs[:-1])]
+        lat.append(self.bott(torch.cat([top] + [up(m(top), top) for m in self.ppm], 1)))
+        for i in range(3, 0, -1):
+            lat[i - 1] = lat[i - 1] + up(lat[i], lat[i - 1])
+        outs = [self.fpn[i](lat[i]) for i in range(3)] + [lat[3]]
+        outs = [outs[0]] + [up(o, outs[0]) for o in outs[1:]]
+        return self.fuse(torch.cat(outs, 1))
+
+
+class TerraMindSeg(nn.Module):
+    def __init__(self, backbone_name, enc_size=224, pretrained=True, dec_ch=256, aux_feat=32):
+        super().__init__()
+        assert enc_size % 16 == 0, "enc_size باید مضرب ۱۶ باشد"
+        self.enc_size = enc_size
+        self.train_encoder = True
+        self.backbone = build_backbone(backbone_name, pretrained)
+        # Run a test forward pass on CPU to determine the number of layers, token dimensions, and token grid
+        was = self.backbone.training
+        self.backbone.eval()
+        with torch.no_grad():
+            feats = self._encode(torch.zeros(1, 13, enc_size, enc_size))
+        self.backbone.train(was)
+        L = len(feats)
+        self.n_layers = L
+        self.sel = [L // 4 - 1, L // 2 - 1, 3 * L // 4 - 1, L - 1]       # base/small/tiny: [2,5,8,11]
+        self.dim, N = feats[0].shape[-1], feats[0].shape[1]
+        g = int(round(N ** 0.5))
+        if g * g != N:
+            g = int(round((N - 1) ** 0.5))
+            assert g * g == N - 1, f"تعداد توکن‌ها ({N}) مربع کامل نیست؛ merge_method را بررسی کنید"
+        self.g = g
+        self.neck = Pyramid(self.dim, dec_ch)
+        self.uper = UperHead(dec_ch)
+        self.aux = nn.Sequential(cbr(len(IDX_AUX), aux_feat), cbr(aux_feat, aux_feat))
+        self.head = nn.Sequential(cbr(dec_ch + aux_feat, 64), nn.Conv2d(64, 1, 1))
+
+    def set_encoder_trainable(self, flag):
+        self.train_encoder = bool(flag)
+        for p in self.backbone.parameters():
+            p.requires_grad = bool(flag)
+
+    def _encode(self, x):
+        if x.shape[-1] != self.enc_size or x.shape[-2] != self.enc_size:
+            x = F.interpolate(x, size=(self.enc_size, self.enc_size), mode="bilinear", align_corners=False)
+        inp = {"S2L2A": x[:, IDX_S2], "S1GRD": x[:, IDX_S1], "DEM": x[:, IDX_DEM]}
+        with torch.set_grad_enabled(self.train_encoder and torch.is_grad_enabled()):
+            out = self.backbone(inp)
+        if torch.is_tensor(out):
+            raise RuntimeError("خروجی انکودر یک Tensor است؛ انتظار لیست خروجی لایه‌ها را داشتیم. نسخه‌ی TerraTorch را بررسی کنید.")
+        return list(out)
+
+    def forward(self, x):                                    # x: (B,13,H,W), normalized
+        H, W = x.shape[-2:]
+        feats = self._encode(x)
+        maps = [tokens_to_map(feats[i], self.g) for i in self.sel]
+        d = self.uper(self.neck(maps))
+        d = F.interpolate(d, size=(H, W), mode="bilinear", align_corners=False)
+        a = self.aux(x[:, IDX_AUX])                          # Late Fusion at full resolution
+        return self.head(torch.cat([d, a], 1))
+# ===== TERRAMIND MODEL (END) =====
+
+
+def _load_terramind_ckpt(k, run_dir):
+    ck = torch.load(run_dir / f"fold_{k}" / "best_model.pth", map_location=device, weights_only=False)
+    c = ck["config"]
+    m = TerraMindSeg(c["backbone"], c["enc_size"], pretrained=False, dec_ch=c["dec_ch"], aux_feat=c["aux_feat"])
+    m.load_state_dict(ck["model_state"])
+    return m, ck, run_dir / f"fold_{k}" / "history.csv"
+
+
+def load_terramind(k, run_dir):            # For the "Overfitting Table" script (returns 5 values)
+    m, ck, hp = _load_terramind_ckpt(k, run_dir)
+    return m, ck["norm_mean"], ck["norm_std"], (lambda mod, x: mod(x)), hp
+
+
+def load_terramind_step7(k, run_dir):      # For the "Step 7 / Threshold" script (returns 4 values)
+    m, ck, _ = _load_terramind_ckpt(k, run_dir)
+    return m, ck["norm_mean"], ck["norm_std"], (lambda mod, x: mod(x))
+
+
+LOADERS = {"UNet": load_unet, "SegFormer": load_segformer, "DeepLabV3+": load_deeplab, "TerraMind-Frozen": load_terramind_step7, "TerraMind-Full": load_terramind_step7}
+
+
+class TestDS(Dataset):
+    def __init__(self, idx, mean, std):
+        self.idx, self._h5 = np.asarray(idx, np.int64), None
+        self.mean = np.asarray(mean, np.float32)[:, None, None]; self.std = np.asarray(std, np.float32)[:, None, None]
+    def __len__(self): return len(self.idx)
+    def __getitem__(self, i):
+        if self._h5 is None: self._h5 = h5py.File(H5_ORIG, "r")
+        x = np.asarray(self._h5["X"][int(self.idx[i])], np.float32)
+        if x.shape[0] != 13 and x.shape[-1] == 13: x = np.moveaxis(x, -1, 0)
+        y = np.squeeze(np.asarray(self._h5["Y"][int(self.idx[i])]))
+        bad = invalid_input_pixels(x)
+        valid = ~bad & (y != IGNORE); target = (y == FLOOD) & valid
+        x = (x - self.mean) / self.std; x[:, bad] = 0.0
+        return torch.from_numpy(np.ascontiguousarray(x)), torch.from_numpy(target), torch.from_numpy(valid)
+
+
+
+@torch.no_grad()
+def predict(model, fwd, ds):
+    """Return flood probability, valid-pixel mask, and ground-truth labels for each patch."""
+    pr, va, tg = [], [], []
+    for xb, tb, vb in DataLoader(ds, batch_size=BATCH, shuffle=False, num_workers=0):
+        prob = torch.sigmoid(fwd(model, xb.to(device)).float())[:, 0]
+        pr.append(prob.cpu().numpy()); va.append(vb.numpy()); tg.append(tb.numpy())
+    return np.concatenate(pr), np.concatenate(va), np.concatenate(tg)
+
+
+# ---------- Combined dataset and manifests ----------
+with h5py.File(H5_ORIG, "r") as f:
+    COORDS = f["coords"][:].astype(int); REGION = f["region"][:].astype(int)
+N = len(COORDS); print("تعداد کل Patch:", N)
+
+val_ids, test_ids = {}, None
+for k in FOLDS:
+    m = pd.read_csv(NON_AUG_DIR / f"fold_{k}_manifest.csv"); m["split"] = m["split"].astype(str).str.strip().str.lower()
+    val_ids[k] = m.loc[m.split == "validation", "patch_id"].astype(int).values
+    t = m.loc[m.split == "test", "patch_id"].astype(int).values
+    if test_ids is None: test_ids = t
+    assert set(t) == set(test_ids), f"Test در Fold {k} فرق دارد"
+allv = np.concatenate([val_ids[k] for k in FOLDS])
+assert len(allv) == len(set(allv)), "یک Patch در چند Fold Validation است!"
+assert not set(allv) & set(test_ids), "Validation و Test هم‌پوشانی دارند!"
+print(f"Validation (خارج از آموزش): {len(allv)} | Test: {len(test_ids)} | جمع: {len(allv) + len(test_ids)} از {N}")
+assert len(allv) + len(test_ids) == N, "همه‌ی Patchها پوشش داده نشدند!"
+
+GEO = {}
+for r, cfg in REGIONS.items():
+    with h5py.File(cfg["h5"], "r") as h:
+        GEO[r] = dict(W=int(h.attrs["width"]), H=int(h.attrs["height"]), crs=CRS.from_wkt(h.attrs["crs_wkt"]),
+                      tr=Affine(*[float(v) for v in h.attrs["transform"]]))
+    print(f"  {cfg['name']}: {GEO[r]['W']}x{GEO[r]['H']} | {GEO[r]['crs'].to_string()[:20]}")
+
+
+def write_tif(path, arr, r, dtype, nodata):
+    g = GEO[r]
+    with rasterio.open(path, "w", driver="GTiff", height=g["H"], width=g["W"], count=1, dtype=dtype,
+                       crs=g["crs"], transform=g["tr"], nodata=nodata, compress="lzw") as dst:
+        dst.write(arr.astype(dtype), 1)
+
+
+def to_raster(r, per_patch, fill, dtype):
+    g = GEO[r]; out = np.full((g["H"], g["W"]), fill, dtype=dtype)
+    for pid in np.where(REGION == r)[0]:
+        row, col, h, w = COORDS[pid]
+        out[row:row + h, col:col + w] = per_patch[pid, :h, :w]
+    return out
+
+
+VALID = np.zeros((N, P, P), bool); TARGET = np.zeros((N, P, P), bool); REF_DONE = False
+
+for name, cfg in MODELS.items():
+    if not cfg["enabled"]: continue
+    if not cfg["run_dir"].exists():
+        print(f"\n[{name}] پوشه‌ی آزمایش پیدا نشد؛ رد شد: {cfg['run_dir']}"); continue
+    print(f"\n########## {name} ##########")
+    cfg["out_dir"].mkdir(parents=True, exist_ok=True); tag = name.replace("+", "plus")
+    prob = np.zeros((N, P, P), np.float32); test_sum = np.zeros((len(test_ids), P, P), np.float32)
+    for k in FOLDS:
+        model, mean, std, fwd = LOADERS[name](k, cfg["run_dir"]); model.to(device).eval()
+        idx = np.concatenate([val_ids[k], test_ids])
+        p, v, t = predict(model, fwd, TestDS(idx, mean, std))
+        nv = len(val_ids[k])
+        prob[val_ids[k]] = p[:nv]; test_sum += p[nv:]
+        VALID[idx] = v; TARGET[idx] = t
+        print(f"  Fold {k}: Validation {nv} + Test {len(test_ids)} ✓")
+        del model; torch.cuda.empty_cache()
+    prob[test_ids] = test_sum / len(FOLDS)
+
+    pred = (prob >= THRESHOLD) & VALID
+    # Check: aggregate out-of-training Dice (for verification; it should be close to the validation results)
+    for label, ids in (("Validation(OOF)", allv), ("Test(ensemble)", test_ids)):
+        tp = (pred[ids] & TARGET[ids]).sum(); fp = (pred[ids] & ~TARGET[ids]).sum(); fn = (~pred[ids] & TARGET[ids]).sum()
+        print(f"  Dice تجمعی {label}: {2 * tp / (2 * tp + fp + fn + 1e-12):.4f}")
+
+    for r, rc in REGIONS.items():
+        pm = to_raster(r, prob, -9999.0, np.float32)
+        vm = to_raster(r, VALID, False, bool)
+        tm = to_raster(r, TARGET, False, bool)
+        binary = np.where(vm, (pm >= THRESHOLD).astype(np.uint8), 255).astype(np.uint8)
+        err = np.full(binary.shape, 255, np.uint8); pb = binary == 1
+        err[vm & ~pb & ~tm] = 0; err[vm & pb & tm] = 1; err[vm & pb & ~tm] = 2; err[vm & ~pb & tm] = 3
+        pm[~vm] = -9999.0
+        base = cfg["out_dir"] / f"{tag}_{rc['name']}"
+        write_tif(f"{base}_binary.tif", binary, r, "uint8", 255)
+        write_tif(f"{base}_probability.tif", pm, r, "float32", -9999.0)
+        write_tif(f"{base}_error.tif", err, r, "uint8", 255)
+        if not REF_DONE:
+            REF_DIR.mkdir(parents=True, exist_ok=True)
+            write_tif(REF_DIR / f"{rc['name']}_groundtruth.tif", np.where(vm, tm.astype(np.uint8), 255), r, "uint8", 255)
+            sp = np.zeros((N, P, P), np.uint8); sp[allv] = 1; sp[test_ids] = 2
+            write_tif(REF_DIR / f"{rc['name']}_patch_split.tif", to_raster(r, sp, 0, np.uint8), r, "uint8", 0)
+        n_ok = int(vm.sum()); print(f"  {rc['name']}: پیکسل معتبر {n_ok:,} | سیلاب پیش‌بینی‌شده {int((binary == 1).sum()):,}")
+    REF_DONE = True
+    print(f"  نقشه‌ها در {cfg['out_dir']}")
+print("\nمرجع (برچسب واقعی و نقشه‌ی Validation/Test):", REF_DIR)
