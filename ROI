@@ -1,0 +1,245 @@
+# -*- coding: utf-8 -*-
+# =====================================================================
+# شکل «منطقه‌ی مطالعاتی» : (a) موقعیت در ایران  (b) گلستان  (c) خوزستان
+# با همان تم نقشه‌های دیگر (پالت Okabe-Ito، قاب نازک، حروف پنل، نوار مقیاس، شمال).
+#  * دو نقشه با «یک مقیاس» رسم می‌شوند تا اندازه‌ی واقعی دو منطقه قابل مقایسه باشد.
+#  * اگر فایل groundtruth هر منطقه موجود باشد، سیلاب مرجع داخل مرز هم نشان داده می‌شود.
+# نیازها:  pip install geopandas rasterio
+# =====================================================================
+import os, sys, math, warnings
+import numpy as np
+import geopandas as gpd
+import rasterio
+from rasterio.enums import Resampling
+from rasterio.vrt import WarpedVRT
+from rasterio.windows import Window, from_bounds
+
+import matplotlib
+if "google.colab" not in sys.modules:
+    matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
+from matplotlib.patches import Patch, Rectangle
+from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator, FuncFormatter
+
+warnings.filterwarnings("ignore")
+
+# ---------------------------------------------------------------------
+# تنظیمات
+# ---------------------------------------------------------------------
+GEOJSON = {                      # مرز منطقه‌ی مطالعاتی (CRS داخل فایل خوانده می‌شود)
+    "Golestan":  "/content/drive/MyDrive/ROI/Geojason/golestan.geojson",
+    "Khuzestan": "/content/drive/MyDrive/ROI/Geojason/khuzestan.geojson",
+}
+OVERVIEW_FILE = "/content/drive/MyDrive/Model/Maps/Figures/iran_overview.geojson"   # فایل کوچک همراه اسکریپت
+GT_DIR  = "/content/drive/MyDrive/Model/Maps/Reference"        # <Region>_groundtruth.tif  (اختیاری)
+OUT_DIR = "/content/drive/MyDrive/Model/Maps/Figures"
+STEM    = "StudyArea_layout"
+
+SHOW_FLOOD_REFERENCE = True      # اگر groundtruth پیدا شد، سیلاب مرجع را هم نشان بده
+# هر منطقه در «سیستم مختصات خودش» رسم می‌شود (همان CRS داخل فایل geojson، مثلاً گلستان UTM 40N و خوزستان UTM 39N).
+# فقط اگر CRS داخل یک فایل غلط ثبت شده، اینجا اصلاحش کنید؛ مثال: CRS_OVERRIDE = {"Khuzestan": "EPSG:32639"}
+CRS_OVERRIDE = {}
+FIG_WIDTH_IN, DPI, FORMATS = 7.2, 300, ("png", "pdf")
+PAD_FRAC = 0.06                  # حاشیه‌ی اطراف مرز (نسبت به ابعاد)
+MAX_PX = 2200
+SHOW_INLINE = True
+
+C_FLOOD, C_NOFLOOD = "#0072B2", "#EFEFE9"            # همان رنگ‌های نقشه‌های مدل‌ها
+C_OUTLINE, C_MARK = "#222222", "#D55E00"
+C_SEA, C_LAND, C_IRAN = "#DCE9F2", "#E4E4E0", "#F7F3E3"
+
+plt.rcParams.update({"font.family": "sans-serif",
+                     "font.sans-serif": ["Arial", "Liberation Sans", "DejaVu Sans"],
+                     "pdf.fonttype": 42, "ps.fonttype": 42})
+
+
+# ---------------------------------------------------------------------
+# ابزارها
+# ---------------------------------------------------------------------
+def read_gt(path, bounds, crs):
+    """groundtruth (0/1/255) را در همان CRS نمایش و محدوده‌ی bounds می‌خواند."""
+    with rasterio.open(path) as src:
+        with WarpedVRT(src, crs=crs, resampling=Resampling.nearest) as v:
+            win = from_bounds(*bounds, transform=v.transform)
+            win = Window(math.floor(win.col_off), math.floor(win.row_off),
+                         math.ceil(win.width), math.ceil(win.height)).intersection(Window(0, 0, v.width, v.height))
+            sc = min(1.0, MAX_PX / max(win.width, win.height))
+            a = v.read(1, window=win, out_shape=(max(1, int(win.height * sc)), max(1, int(win.width * sc))),
+                       resampling=Resampling.mode)
+            l, b, r, t = rasterio.windows.bounds(win, v.transform)
+    return np.ma.masked_where(~np.isin(a, [0, 1]), a), (l, r, b, t)
+
+
+def style_axes(ax, ext, left=True, ylabel=False):
+    l, r, b, t = ext
+    ax.set_xlim(l, r); ax.set_ylim(b, t); ax.set_aspect("equal", adjustable="box")
+    ax.xaxis.set_major_locator(MaxNLocator(3)); ax.yaxis.set_major_locator(MaxNLocator(4))
+    f = FuncFormatter(lambda v, _: f"{v/1000:.0f}")
+    ax.xaxis.set_major_formatter(f); ax.yaxis.set_major_formatter(f)
+    ax.tick_params(labelsize=5.5, length=2, width=.5, pad=1.5)
+    for lab in ax.get_yticklabels():
+        lab.set_rotation(90); lab.set_va("center")
+    for s in ax.spines.values():
+        s.set_linewidth(.6)
+    ax.set_xlabel("Easting (km)", fontsize=6, labelpad=1.5)
+    if ylabel:
+        ax.set_ylabel("Northing (km)", fontsize=6, labelpad=1.5)
+
+
+def add_scalebar(ax, ext, right=False):
+    l, r, b, t = ext; w, h = r - l, t - b
+    L = max([n for n in (1, 2, 5, 10, 20, 25, 50) if n * 1000 <= 0.35 * w] or [1]) * 1000
+    x0 = (r - .05 * w - L) if right else (l + .05 * w)
+    y0, bh = b + .06 * h, .016 * h
+    for i in range(4):
+        ax.add_patch(Rectangle((x0 + i * L / 4, y0), L / 4, bh, fc="k" if i % 2 == 0 else "w",
+                               ec="k", lw=.4, zorder=6))
+    for x, s in [(x0, "0"), (x0 + L, f"{L/1000:g} km")]:
+        ax.text(x, y0 + bh * 1.9, s, ha="center", va="bottom", fontsize=5.5, zorder=6)
+
+
+def add_north(ax):
+    ax.annotate("", xy=(.92, .91), xytext=(.92, .79), xycoords="axes fraction",
+                arrowprops=dict(arrowstyle="-|>", lw=1, color="k", mutation_scale=7), zorder=6)
+    ax.text(.92, .915, "N", transform=ax.transAxes, ha="center", va="bottom",
+            fontsize=7, fontweight="bold", zorder=6)
+
+
+def crs_label(crs):
+    """برچسب کوتاه CRS، مثلاً «WGS 84 / UTM zone 40N»."""
+    nm = crs.name if getattr(crs, "name", None) else crs.to_string()
+    return nm.split("/")[-1].strip().replace("zone ", "")      # «UTM 40N» (دیتوم را در کپشن بنویسید)
+
+
+def load_overview():
+    paths = [OVERVIEW_FILE]
+    for p in paths:
+        if os.path.exists(p):
+            return gpd.read_file(p)
+    try:     # اگر فایل نبود، از Natural Earth (دامنه‌ی عمومی) بخوان
+        url = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_admin_0_countries.geojson"
+        g = gpd.read_file(url)
+        return g.cx[40:67, 21:43]
+    except Exception as e:
+        print("نقشه‌ی موقعیت ساخته نشد (فایل overview پیدا نشد):", e)
+        return None
+
+
+# ---------------------------------------------------------------------
+# شکل
+# ---------------------------------------------------------------------
+def main():
+    regs = {}
+    for name, p in GEOJSON.items():
+        g = gpd.read_file(p)
+        print(f"{name}: CRS فایل = {g.crs.to_string()}  ({g.crs.name})")
+        if name in CRS_OVERRIDE:
+            g = g.set_crs(CRS_OVERRIDE[name], allow_override=True)
+        if g.crs is None or not g.crs.is_projected:
+            raise ValueError(f"{name}: فایل باید CRS متری (UTM) داشته باشد؛ CRS فعلی: {g.crs}")
+        regs[name] = g
+
+    # --- محدوده‌ی هر پنل: مرز + حاشیه ، با ارتفاع مشترک (مقیاس یکسان)
+    pad = {n: PAD_FRAC * max(np.diff(g.total_bounds[[0, 2]])[0], np.diff(g.total_bounds[[1, 3]])[0])
+           for n, g in regs.items()}
+    box = {}
+    for n, g in regs.items():
+        x0, y0, x1, y1 = g.total_bounds
+        box[n] = [x0 - pad[n], y0 - pad[n], x1 + pad[n], y1 + pad[n]]
+    Hm = max(b[3] - b[1] for b in box.values())
+    for n, b in box.items():
+        cy = (b[1] + b[3]) / 2; b[1], b[3] = cy - Hm / 2, cy + Hm / 2
+    widths = {n: (b[2] - b[0]) for n, b in box.items()}
+
+    # --- ابعاد شکل (اینچ): مقیاس s (اینچ بر متر) برای هر دو نقشه یکی است
+    ov = load_overview()
+    lon0, lon1, lat0, lat1 = 43.0, 64.0, 24.5, 40.5
+    r_o = ((lon1 - lon0) / (lat1 - lat0)) * math.cos(math.radians(32)) if ov is not None else 0
+    LM, GAP_O, GAP, RM = .52, .38 if ov is not None else 0, .42, .06
+    s = (FIG_WIDTH_IN - LM - GAP_O - GAP - RM) / (r_o * Hm + sum(widths.values()))
+    ph = Hm * s; ow = r_o * ph
+    H_IN = ph + .30 + .62                           # عنوان + راهنما
+    fig = plt.figure(figsize=(FIG_WIDTH_IN, H_IN))
+    y_bot = .62 / H_IN
+
+    def axes_at(x_in, w_in):
+        return fig.add_axes([x_in / FIG_WIDTH_IN, y_bot, w_in / FIG_WIDTH_IN, ph / H_IN])
+
+    letter = iter("abc")
+    x = LM
+    # ---------------- (a) موقعیت
+    if ov is not None:
+        ax = axes_at(x, ow)
+        ax.set_facecolor(C_SEA)
+        ov.plot(ax=ax, color=C_LAND, edgecolor="#9A9A94", linewidth=.35, zorder=1)
+        ov[ov["NAME"] == "Iran"].plot(ax=ax, color=C_IRAN, edgecolor="#555555", linewidth=.7, zorder=2)
+        ax.set_xlim(lon0, lon1); ax.set_ylim(lat0, lat1)
+        ax.set_xlabel(""); ax.set_ylabel("")
+        ax.set_aspect(1 / math.cos(math.radians(32)), adjustable="box")
+        ax.xaxis.set_major_locator(MaxNLocator(3)); ax.yaxis.set_major_locator(MaxNLocator(4))
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}°E"))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}°N"))
+        ax.tick_params(labelsize=5.5, length=2, width=.5, pad=1.5)
+        for lab in ax.get_yticklabels():
+            lab.set_rotation(90); lab.set_va("center")
+        for sp in ax.spines.values():
+            sp.set_linewidth(.6)
+        ax.text(53.3, 32.6, "IRAN", fontsize=7, fontweight="bold", color="#555555", ha="center")
+        for i, (n, g) in enumerate(regs.items()):
+            ll = g.to_crs(4326).total_bounds
+            cx, cy = (ll[0] + ll[2]) / 2, (ll[1] + ll[3]) / 2
+            ax.add_patch(Rectangle((ll[0], ll[1]), ll[2] - ll[0], ll[3] - ll[1], fill=False,
+                                   ec=C_MARK, lw=1.2, zorder=6))
+            tag = "b" if i == 0 else "c"
+            dx, dy = (-0.1, 1.3) if n == "Golestan" else (-1.0, -1.3)
+            ax.annotate(f"({tag}) {n}", xy=(cx, cy), xytext=(cx + dx + (1.2 if n == 'Golestan' else -0.3), cy + dy),
+                        fontsize=6.2, fontweight="bold", color=C_MARK, ha="left" if n == "Golestan" else "right",
+                        va="center", zorder=7,
+                        arrowprops=dict(arrowstyle="-", lw=.6, color=C_MARK, shrinkA=0, shrinkB=2))
+        ax.set_title(f"({next(letter)}) Location", loc="left", fontsize=7.5, fontweight="bold", pad=3)
+        x += ow + GAP_O
+    # ---------------- (b),(c) نقشه‌ها
+    gt_used = False
+    first = True
+    for n, g in regs.items():
+        b = box[n]; w_in = widths[n] * s
+        ax = axes_at(x, w_in); ext = (b[0], b[2], b[1], b[3])
+        gtp = os.path.join(GT_DIR, f"{n}_groundtruth.tif")
+        if SHOW_FLOOD_REFERENCE and os.path.exists(gtp):
+            arr, e = read_gt(gtp, b, regs[n].crs)
+            ax.imshow(arr, cmap=ListedColormap([C_NOFLOOD, C_FLOOD]), vmin=0, vmax=1, extent=e,
+                      origin="upper", interpolation="nearest", zorder=1)
+            gt_used = True
+        else:
+            g.plot(ax=ax, color=C_NOFLOOD, edgecolor="none", zorder=1)
+        g.boundary.plot(ax=ax, color=C_OUTLINE, linewidth=.9, zorder=5)
+        style_axes(ax, ext, ylabel=True)
+        add_scalebar(ax, ext, right=(n == "Golestan")); add_north(ax)
+        ax.set_title(f"({next(letter)}) {n}", loc="left", fontsize=7.5, fontweight="bold", pad=3)
+        ax.set_title(crs_label(g.crs), loc="right", fontsize=6, color="#444444", pad=3)
+        x += w_in + GAP
+    # ---------------- راهنما
+    hs = [Line2D([0], [0], color=C_OUTLINE, lw=1.0, label="Study-area boundary")]
+    if gt_used:
+        hs = [Patch(fc=C_FLOOD, ec="k", lw=.4, label="Reference flood"),
+              Patch(fc=C_NOFLOOD, ec="k", lw=.4, label="Reference non-flood")] + hs
+    else:
+        hs = [Patch(fc=C_NOFLOOD, ec=C_OUTLINE, lw=.6, label="Study area")]
+    if ov is not None:
+        hs.append(Line2D([0], [0], color=C_MARK, lw=1.2, label="Extent of panels (b), (c)"))
+    fig.legend(handles=hs, loc="lower center", bbox_to_anchor=(.5, .0), ncol=len(hs), frameon=False,
+               fontsize=6.5, handlelength=1.6, columnspacing=1.6)
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    for f in FORMATS:
+        p = os.path.join(OUT_DIR, f"{STEM}.{f}")
+        fig.savefig(p, dpi=DPI, bbox_inches="tight", facecolor="white"); print("saved:", p)
+    if SHOW_INLINE and "google.colab" in sys.modules:
+        plt.show()
+    plt.close(fig)
+
+
+if __name__ == "__main__":
+    main()
